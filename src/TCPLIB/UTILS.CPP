@@ -89,6 +89,7 @@
 
 
 
+static const char *CPU_Strings[] = {"8086", "80186", "80286", "80386", "80486", "Pentium", "PPro"};
 
 
 
@@ -784,7 +785,27 @@ int8_t Utils::initStack( uint8_t tcpSockets,
 
   if ( Trace_Debugging ) {
 
-    Trace_tprintf( "mTCP " MTCP_PROGRAM_NAME " Version: " __DATE__ "\n" );
+    char const *cpuStr;
+
+    #if defined(__SW_0)
+    cpuStr = CPU_Strings[0];
+    #elif defined(__SW_1)
+    cpuStr = CPU_Strings[1];
+    #elif defined(__SW_2)
+    cpuStr = CPU_Strings[2];
+    #elif defined(__SW_3)
+    cpuStr = CPU_Strings[3];
+    #elif defined(__SW_4)
+    cpuStr = CPU_Strings[4];
+    #elif defined(__SW_5)
+    cpuStr = CPU_Strings[5];
+    #elif defined(__SW_6)
+    cpuStr = CPU_Strings[6];
+    #endif
+
+    Trace_tprintf( "mTCP " MTCP_PROGRAM_NAME " Version: " __DATE__ ", Compile target: %s\n", cpuStr );
+
+
 
     Trace_tprintf( "  %s=0x%x MAC=%02X.%02X.%02X.%02X.%02X.%02X %s=%d\n",
                    Parm_PacketInt, selectedPacketInt,

@@ -18,7 +18,6 @@
 # -ei   Allocate an "int" for all enum types
 # -zp2  Allow compiler to add padding to structs
 # -zpw  Use with above; make sure you are warning free!
-# -0    8088/8086 class code generation
 # -s    disable stack overflow checking
 # -zmf  put each function in a new code segment; helps with linking
 
@@ -30,19 +29,27 @@
 #
 # Note: Unicode support is standard now.  Delete the next two lines if you don't want it.
 
+!include ..\GLOBAL.MK
+
+memory_model = -ml
+
 extra_objs = unicode.obj
 extra_opts = -DFILEXFER -DRLE_GRAPHICS -DTELNET_UNICODE -DSIXEL_GRAPHICS
 
-
-tcp_h_dir = ..\..\TCPINC\
-tcp_c_dir = ..\..\TCPLIB\
-common_h_dir = ..\..\INCLUDE
-
-memory_model = -ml
-compile_options = -0 $(memory_model) -DCFG_H="telnet.cfg" -oh -ok -ot -s -oa -ei -zp2 -zpw -we -ob -ol+ -oi+
+compile_options = $(cpu_flag) $(memory_model) -DCFG_H="telnet.cfg" -oh -ok -ot -s -oa -ei -zp2 -zpw -we -ob -ol+ -oi+
 compile_options += -i=$(tcp_h_dir) -i=$(common_h_dir)
 
-tcpobjs = packet.obj arp.obj eth.obj ip.obj tcp.obj tcpsockm.obj udp.obj utils.obj dns.obj timer.obj ipasm.obj trace.obj
+!ifeq memory_model -mc
+packet2_options = -zu
+!endif
+!ifeq memory_model -ml
+packet2_options = -zu
+!endif
+!ifeq memory_model -mh
+packet2_options = -zu
+!endif
+
+tcpobjs = packet.obj packet2.obj arp.obj eth.obj ip.obj tcp.obj tcpsockm.obj udp.obj utils.obj dns.obj timer.obj ipasm.obj trace.obj
 objs = telnet.obj telnetsc.obj keys.obj ymodem.obj $(extra_objs)
 
 all : clean telnet.exe
@@ -56,7 +63,7 @@ clean : .symbolic
   @del *.map
 
 patch : .symbolic
-  ..\..\utils\ptach telnet.exe telnet.map $(memory_model)
+	..\..\utils\ptach telnet.exe telnet.map $(memory_model)
 
 .asm : $(tcp_c_dir)
 
@@ -68,6 +75,8 @@ patch : .symbolic
 .cpp.obj :
   wpp $[* $(compile_options) $(extra_opts)
 
+packet2.obj : packet2.cpp
+  wpp $[* $(compile_options) $(packet2_options)
 
 telnet.exe : $(tcpobjs) $(objs)
   wlink system dos option map option eliminate option stack=4096 name $@ file *.obj

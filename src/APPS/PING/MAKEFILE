@@ -19,21 +19,29 @@
 # -ei   Allocate an "int" for all enum types
 # -zp2  Allow compiler to add padding to structs
 # -zpw  Use with above; make sure you are warning free!
-# -0    8088/8086 class code generation
 # -s    disable stack overflow checking
 # -zmf  put each function in a new code segment; helps with linking
 
 # For this code performance is not an issue.  Make it small.
 
-tcp_h_dir = ..\..\TCPINC\
-tcp_c_dir = ..\..\TCPLIB\
-common_h_dir = ..\..\INCLUDE
+!include ..\GLOBAL.MK
 
 memory_model = -ms
-compile_options = -0 $(memory_model) -DCFG_H="ping.cfg" -s -oh -ok -os -oa -ei -zp2 -zpw -we
+
+compile_options = $(cpuflag) $(memory_model) -DCFG_H="ping.cfg" -s -oh -ok -os -oa -ei -zp2 -zpw -we
 compile_options += -i=$(tcp_h_dir) -i=$(common_h_dir)
 
-tcpobjs = packet.obj arp.obj eth.obj ip.obj utils.obj timer.obj ipasm.obj udp.obj dns.obj trace.obj
+!ifeq memory_model -mc
+packet_options2 = -zu
+!endif
+!ifeq memory_model -ml
+packet_options2 = -zu
+!endif
+!ifeq memory_model -mh
+packet_options2 = -zu
+!endif
+
+tcpobjs = packet.obj packet2.obj arp.obj eth.obj ip.obj utils.obj timer.obj ipasm.obj udp.obj dns.obj trace.obj
 objs = ping.obj
 
 all : clean ping.exe
@@ -54,10 +62,13 @@ patch : .symbolic
 .cpp : $(tcp_c_dir)
 
 .asm.obj :
-  wasm -0 $(memory_model) $[*
+  wasm $(cpuflag) $(memory_model) $[*
 
 .cpp.obj :
   wpp $[* $(compile_options)
+
+packet2.obj : packet2.cpp
+  wpp $[* $(compile_options) $(packet_options2)
 
 ping.exe : $(tcpobjs) $(objs)
   wlink system dos option map option eliminate option stack=4096 name $@ file *.obj

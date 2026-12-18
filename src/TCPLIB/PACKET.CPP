@@ -79,8 +79,8 @@
 // We don't ever use the incoming length, so as an optimization we
 // can #define it out.
 //
-static uint8_t *Buffer[ PACKET_RB_SIZE ];
-static uint16_t Buffer_len[ PACKET_RB_SIZE ];
+uint8_t *Buffer[ PACKET_RB_SIZE ];
+uint16_t Buffer_len[ PACKET_RB_SIZE ];
 
 // Ring buffer indices
 uint8_t   Buffer_first;   // Oldest packet in the ring, first to process
@@ -88,8 +88,8 @@ uint8_t   Buffer_next;    // Newest packet in the ring, add incoming here.
 
 
 // Free list, implemented as a stack.
-static uint8_t  *Buffer_fs[ PACKET_BUFFERS ];
-static uint8_t   Buffer_fs_index;
+uint8_t  *Buffer_fs[ PACKET_BUFFERS ];
+uint8_t   Buffer_fs_index;
 
 
 // Used for deallocating memory.
@@ -97,7 +97,7 @@ static void     *BufferMemPtr;
 
 
 // For use by the packet driver in between receive calls.  Don't touch this.
-static uint8_t  *Buffer_packetBeingCopied;
+uint8_t  *Buffer_packetBeingCopied;
 
 
 // Track this statistic so that we know if we get close to running out of
@@ -340,87 +340,8 @@ void Packet_registerDefault( void (*f)(uint8_t *packet, uint16_t) ) {
 //--------------------------------------------------------------------------
 //
 // Packet driver code
-
-
-
-
-// The magic receiver function.
-//
-// This is the function called by the packet driver when it receives a packet.
-// There are actually two calls; one call to get a buffer for the new packet
-// and one call to tell us when the packet has been copied into the buffer.
-//
-// If no buffers are available or the incoming packet is bigger than our buffer
-// size then tell the packet driver to drop the packet.  Otherwise, provide
-// the address of the next Buffer to use.
-//
-// Once the second call is made a new buffer is available to use for processing.
-// It is added to the the end of the ring buffer.
-
-static void far interrupt receiver( union INTPACK r ) {
-
-  if ( r.w.ax == 0 ) {
-
-    #ifdef TORTURE_TEST_PACKET_LOSS
-    if ( (r.w.cx>PACKET_BUFFER_LEN) || (Buffer_fs_index == 0) || ((rand() % TORTURE_TEST_PACKET_LOSS) == 0 )) {
-    #else
-    if ( (r.w.cx>PACKET_BUFFER_LEN) || (Buffer_fs_index == 0) ) {
-    #endif
-
-      r.w.es = r.w.di = 0;
-      Packets_dropped++;
-    }
-    else {
-      Buffer_fs_index--;
-      Buffer_packetBeingCopied = Buffer_fs[ Buffer_fs_index ];
-      r.w.es = FP_SEG( Buffer_fs[ Buffer_fs_index ] );
-      r.w.di = FP_OFF( Buffer_fs[ Buffer_fs_index ] );
-    }
-  }
-  else {
-    Packets_received++;
-    Buffer[ Buffer_next ] = Buffer_packetBeingCopied;
-    Buffer_len[Buffer_next] = r.w.cx;
-
-    #ifdef PACKET_TIMESTAMPS
-    Buffer_ts[ Buffer_next ].coordinatedTime = CoordinatedTime;
-    Buffer_ts[ Buffer_next ].ticks = FastTicks;
-    #endif
-
-
-    Buffer_next++;
-    if ( Buffer_next == PACKET_RB_SIZE ) Buffer_next = 0;
-
-
-    if (Buffer_lowFreeCount > Buffer_fs_index ) {
-      Buffer_lowFreeCount = Buffer_fs_index;
-    }
-  }
-
-  // Custom epilog code.  Some packet drivers can handle the normal
-  // compiler generated epilog, but the Xircom PE3-10BT drivers definitely
-  // can not.
-
-_asm {
-  pop ax
-  pop ax
-  pop es
-  pop ds
-  pop di
-  pop si
-  pop bp
-  pop bx
-  pop bx
-  pop dx
-  pop cx
-  pop ax
-  retf
-};
-
-
-}
-
-
+ 
+extern "C" void far * far receiver( uint16_t handle, uint16_t ax, uint16_t cx );
 
 // Packet_init
 //
