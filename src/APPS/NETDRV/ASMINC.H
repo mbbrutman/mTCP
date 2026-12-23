@@ -400,6 +400,108 @@ extern int readCMOSTime( CMOSTime_t *t  );
 #endif
 
 
+#if defined(__SMALL__) || defined(__MEDIUM__)
+
+extern uint16_t openFileWithHandle( void far * filename );
+#pragma aux openFileWithHandle = \
+  "mov ax, ss"           \
+  "mov ds, ax"           \
+  "mov ax, 3d00h"        \
+  "int 21h"              \
+  "jnc openFileWithHandle1" \
+  "mov ax, 0"            \
+  "openFileWithHandle1:" \
+  parm [dx]              \
+  modify [ax]            \
+  value  [ax];
+
+extern uint16_t closeFileWithHandle( uint16_t handle );
+#pragma aux closeFileWithHandle = \
+  "mov ah, 0x3e"         \
+  "int 21h"              \
+  "jnc closeFileWithHandle1" \
+  "jmp closeFileWithHandle2" \
+  "closeFileWithHandle1:" \
+  "mov ax, 0"             \
+  "closeFileWithHandle2:" \
+  parm   [bx]             \
+  modify [ax]             \
+  value  [ax];
+
+
+#endif
+
+
+// IOCTL pragmas for character mode device drivers.
+//
+// Usage:
+//
+//  int rc = ioctl_read( netHandle, sizeof(net_data), &net_data );
+//  int rc = ioctl_write( netHandle, sizeof(Net_data_t), &net_data );
+//
+// Returns 0xffff if an error or 0 if successful.
+//
+// Memory model note: The IOCTL call wants the buffer to be in ds:dx.  We're
+// using the small memory model so the compiler doesn't recognize ds.  Help
+// it out by setting up ds to be the same as the stack segment.
+
+#if defined(__SMALL__) || defined(__MEDIUM__)
+
+extern uint16_t ioctl_read_char( uint16_t handle, uint16_t len, void far * buf);
+#pragma aux ioctl_read_char = \
+  "mov ax, ss"              \
+  "mov ds, ax"              \
+  "mov ax, 4402h"           \
+  "int 21h"                 \
+  "jnc ioctl_ch_read1"      \
+  "mov ax, 0xffff"          \
+  "jmp ioctl_ch_read_exit"  \
+  "ioctl_ch_read1:"         \
+  "mov ax, 0"               \
+  "ioctl_ch_read_exit:"     \
+  parm [bx] [cx] [dx]       \
+  modify [ax]               \
+  value  [ax];
+
+#endif
+
+
+
+// MSCDEX calls
+
+#if defined(__SMALL__) || defined(__MEDIUM__)
+
+extern uint16_t getMSCDEXDrives( void );
+#pragma aux getMSCDEXDrives = \
+  "mov ax, 0x1500"        \
+  "mov bx, 0"             \
+  "int 0x2f"              \
+  value [bx];
+
+
+extern void getCDRomDeviceList(void far *);
+#pragma aux getCDRomDeviceList = \
+  "push es"              \
+  "push ss"              \
+  "pop  es"              \
+  "mov  ax, 0x1501"      \
+  "int  0x2f"            \
+  "pop  es"              \
+  parm [bx];
+
+extern void getCDRomDeviceLetters(void far *);
+#pragma aux getCDRomDeviceLetters = \
+  "push es"              \
+  "push ss"              \
+  "pop  es"              \
+  "mov  ax, 0x150D"      \
+  "int  0x2f"            \
+  "pop  es"              \
+  parm [bx];
+
+#endif
+
+
 
 
 #endif

@@ -49,6 +49,7 @@
 #include "Dns.h"
 
 
+#include "BPB.H"
 #include "REQHDR.H"
 #include "SHARED.H"
 #include "ASMINC.H"
@@ -63,7 +64,7 @@
 
 
 
-
+// #define NETCD_DEBUG
 
 
 
@@ -150,6 +151,8 @@ const char DOS_11_BPB_formatStr[] = "Detected DOS 1.x %uKB floppy image without 
 Net_data_t far *net_data;
 Unit_t far *curr_unit;
 
+bool BlockDevice = false, CdromDevice = false;
+
 
 
 // Command packet structure
@@ -223,16 +226,25 @@ uint16_t Session = 0;
 #pragma pack (1)
 
 typedef struct {
-  uint32_t filesize;
+  uint32_t filesize32;
   uint16_t flags;           // Right now 0x00 for read-write, 0x01 for read only.
-  uint8_t  jump[3];         // Boot sector start.
-  uint8_t  oemName[8];      // OEM name.
   union {
-    uint8_t  bpbBytes[25];  // 25 bytes of the BPB that we care about.
-    BPB_t    bpb;
-  } bpb_u;
-  uint8_t  reserved[28];    // Only want the first 64 bytes of the boot sector.
-  uint8_t  mediaDesc;       // From the first byte of the FAT.
+    struct {
+      uint8_t  jump[3];         // Boot sector start.
+      uint8_t  oemName[8];      // OEM name.
+      union {
+        uint8_t  bpbBytes[25];  // 25 bytes of the BPB that we care about.
+        BPB_t    bpb;
+      } bpb_u;
+      uint8_t  reserved[28];    // Only want the first 64 bytes of the boot sector.
+      uint8_t  mediaDesc;       // From the first byte of the FAT.
+    } c1;
+    struct {
+      uint32_t blocks;
+      uint8_t  leadout[4];
+      unsigned long long int filesize64;
+    } c2;
+  } client_u;
 } Connect_Resp_t;
 
 
@@ -243,9 +255,6 @@ static const BPB_t DOS_1_160KB = {512, 1, 1, 2,  64, 320, 0xfe, 1, 8, 1, 0, 0};
 static const BPB_t DOS_1_320KB = {512, 2, 1, 2, 112, 640, 0xff, 1, 8, 2, 0, 0};
 
 
-// Signature to verify we have found the NetData structure in memory.
-// The last two bytes are the major and minor revision numbers.
-static const char Signature[] = {'N', 'E', 'T', 'D', 'R', 'I', 'V', 'E', 0x00, SHARED_DATA_VERSION};
 
 
 // Ctrl-Break and Ctrl-C handler.  Check the flag once in a while to see if
@@ -274,16 +283,311 @@ void parseArgs( int argc, char *argv[] );
 
 
 
+// ==========================================================================
+//
+// Signature to verify we have found the NetData structure in memory.
+// The last two bytes are the major and minor revision numbers.
+static const char Signature[] = {'N', 'E', 'T', 'D', 'R', 'I', 'V', 'E', 0x00, SHARED_DATA_VERSION};
 
-static char *CopyrightMsg = "mTCP NetDrive by M Brutman (mbbrutman@gmail.com) (C)opyright 2008-2026\nVersion: " __DATE__ "\n\n";
+bool checkSignature( uint8_t far *target ) {
+  bool match = true;
+  for ( int i=0; i < sizeof(Signature); i++ ) {
+    if ( target[i] != Signature[i] ) {
+      match = false;
+      break;
+    }
+  }
+  return match;
+}
 
-int main( int argc, char *argv[] ) {
 
-  printf( CopyrightMsg );
 
-  parseArgs( argc, argv );
+// ==========================================================================
+//
+// Functions for finding NetDrive in memory.
 
-  DetectedCPU = getCPUType( );
+extern void getListOfLists( void far *target);
+#pragma aux getListOfLists = \
+  "mov   ah, 0x52"           \
+  "int   0x21"               \
+  "mov   [si], bx"           \
+  "mov   [si+2], es"         \
+  parm   [si];
+
+Net_data_t far * findNetDriveFromDPBList( void ) {
+
+  #ifdef NETCD_DEBUG
+  if ( Verbose ) puts( "findNetDriveFromDPBList" );
+  #endif
+
+  // This is gross ..  DOS 4 changed some of the offsets.
+  int offset = 0;
+  if ((dosVersion( ) & 0xFF) > 3) offset++;
+
+  uint8_t far *lol;  // Yes, Lists Of Lists. ;-0
+
+  getListOfLists( &lol );
+
+  // The first element is a pointer to the DPB chain.
+  uint8_t far *dpb = *(uint8_t far * far *)lol;
+
+  while ( FP_OFF(dpb) != 0xffff ) {
+    uint8_t far *deviceHeader = *(uint8_t far * far *)(dpb+0x12+offset);
+
+    #ifdef NETCD_DEBUG
+    if ( Verbose ) {
+      printf( "  DPB: %04X:%04X, drive letter: %c, device header: %04X:%04X\n",
+              FP_SEG(dpb), FP_OFF(dpb), dpb[0] + 'A', FP_SEG(deviceHeader), FP_OFF(deviceHeader) );
+    }
+    #endif
+
+    bool match;
+    uint8_t far *v = deviceHeader;
+    for ( int i=0; i < 128; i++, v++ ) {
+      if ( checkSignature( v ) ) {
+
+        Net_data_t far *rc = (Net_data_t far *)(v + sizeof(Signature));
+
+        // If we didn't get the first drive letter at driver init time, set it
+        // now to be consistent.  (This only happens under DOS 2.x.)
+        if ( rc->firstDriveLetter == 0 ) { rc->firstDriveLetter = dpb[0] + 'A'; }
+
+        #ifdef NETCD_DEBUG
+        if ( Verbose ) {
+          printf( "  Signature found, DPB: %04X:%04X, drive letter: %c, device header: %04X:%04X\n",
+                  FP_SEG(dpb), FP_OFF(dpb), dpb[0] + 'A', FP_SEG(deviceHeader), FP_OFF(deviceHeader) );
+        }
+        #endif
+
+        return rc; 
+      }
+    }
+
+    dpb = *(uint8_t far * far *)(dpb+0x18+offset);
+  }
+
+  return NULL;
+}
+
+
+Net_data_t far *findNetDriveFromFilename( void ) {
+
+  #ifdef NETCD_DEBUG
+  if ( Verbose ) puts( "findNetDriveFromFilename" );
+  #endif
+
+  Net_data_t far *rc = NULL;
+
+  uint16_t driverFileHandle = openFileWithHandle( "NETCD000" );
+  if ( driverFileHandle == 0 ) {
+    #ifdef NETCD_DEBUG
+    if ( Verbose ) { printf( "  NETCD000 device driver not found.\n" ); }
+    #endif
+    return rc;
+  }
+
+  #ifdef NETCD_DEBUG
+  if ( Verbose ) { printf( "  Driver handle for NETCD000: %02X\n", driverFileHandle ); }
+  #endif
+
+  // Use a standard DOS IOCTL read call to get the device driver header.
+  // Once we have the header we will also grab the STRATEGY and INTERRUPT
+  // offsets so that we can make direct calls to the driver later if needed.
+
+  typedef struct {
+    uint8_t      command;
+    uint8_t far *headerAddr;
+  } GetDriverHeader_t;
+
+  GetDriverHeader_t getDriverHeader;
+  getDriverHeader.command = 0;         // Tell the driver to give us the address of it's header.
+  getDriverHeader.headerAddr = 0;
+
+  GetDriverHeader_t far**p = (GetDriverHeader_t far **)MK_FP(FP_SEG(&getDriverHeader), FP_OFF(&getDriverHeader));
+
+  int ioctl_rc = ioctl_read_char( driverFileHandle, sizeof(getDriverHeader), p );
+
+  closeFileWithHandle( driverFileHandle );
+
+  #ifdef NETCD_DEBUG
+  if ( Verbose ) { printf( "  IOCTL read return code: %u\n", ioctl_rc ); }
+  #endif
+
+  if ( ioctl_rc ) {
+    printf( "Error: IOCTL read from NETCD000 failed: %02X\n", ioctl_rc );
+    return rc;
+  }
+
+  // No need to check the name in the driver header.  If the open worked the
+  // device driver name is correct.
+  if ( (getDriverHeader.headerAddr == 0) ) {
+    puts( "Bad driver header address received from IOCTL call to NETCD000");
+    return rc;
+  }
+
+  // Find the signature.
+
+  bool match;
+  uint8_t far *v = getDriverHeader.headerAddr;
+  for ( int i=0; i < 128; i++, v++ ) {
+    if ( checkSignature( v ) ) {
+      rc = (Net_data_t far *)(v + sizeof(Signature));
+      break;
+    }
+  }
+
+  if ( rc == NULL ) {
+    puts( "Driver opened but no signature match." );
+  }
+
+  return rc;
+}
+
+
+
+
+char CDROM_First_Letter;
+bool MSCDEX_found;
+
+typedef struct {
+  uint8_t subUnit;
+  uint16_t deviceHeaderOffset;
+  uint16_t deviceHeaderSegment;
+} DeviceList_t;
+
+
+
+char getFirstCDRomDriveLetter( Net_data_t far *sharedArea ) {
+
+  #ifdef NETCD_DEBUG
+  if ( Verbose ) puts( "getFirstCDRomDriveLetter" );
+  #endif
+
+  uint8_t firstCDRomLetter = 0;
+
+  uint32_t far *int2F = (uint32_t far *)MK_FP( 0, (0x2F*4) );
+
+  if (*int2F == 0) {
+    #ifdef NETCD_DEBUG
+    if ( Verbose ) puts( "  INT 2F not available" );
+    #endif
+    return 0;
+  }
+
+  int mscdexDrives = getMSCDEXDrives( );
+
+  if ( mscdexDrives  == 0 ) {
+    #ifdef NETCD_DEBUG
+    if ( Verbose ) puts( "  MSCDEX not found" );
+    #endif
+    return 0;
+  }
+
+  MSCDEX_found = true;
+
+  DeviceList_t devices[26];
+  char letters[26];
+
+  getCDRomDeviceList( devices );
+  getCDRomDeviceLetters( letters );
+
+  #ifdef NETCD_DEBUG
+  if ( Verbose ) puts("  MSCDEX drive table: (Letter, Device Header Address, SubUnit)");
+  #endif
+  for (int i=0; i < mscdexDrives; i++ ) {
+    #ifdef NETCD_DEBUG
+    if ( Verbose ) printf( "    %c, %04X:%04X, %hu\n", letters[i]+'A', devices[i].deviceHeaderSegment, devices[i].deviceHeaderOffset, devices[i].subUnit);
+    #endif
+    if ( (devices[i].deviceHeaderSegment == FP_SEG(sharedArea)) && (devices[i].subUnit == 0) ) {
+      firstCDRomLetter = letters[i]+'A';
+    }
+  }
+
+  #ifdef NETCD_DEBUG
+  if ( Verbose ) printf( "  NETCD000: First assigned drive letter (from MSCDEX): %c\n", firstCDRomLetter );
+  #endif
+
+  return firstCDRomLetter;
+}
+
+
+
+// NetCD strategy and interrupt fields; we might need these later so if
+// we find CDROM support is enabled stash these away.
+
+void far *NetDrive_cdrom_strategy;
+void far *NetDrive_cdrom_interrupt;
+
+extern void callStrategy(void far *);
+#pragma aux callStrategy = \
+  "push ds"              \
+  "push es"              \
+  "push ss"              \
+  "pop  ds"              \
+  "push ss"              \
+  "pop  es"              \
+  "call NetDrive_cdrom_strategy" \
+  "pop  es"              \
+  "pop  ds"              \
+  parm [bx];
+
+extern void callInterrupt(void);
+#pragma aux callInterrupt = \
+  "push ds"              \
+  "push ss"              \
+  "pop  ds"              \
+  "call NetDrive_cdrom_interrupt" \
+  "pop  ds";
+
+
+
+Unit_t far * getCurrUnit_cdrom( uint8_t targetDrive ) {
+
+  // If CDROM support is loaded we have already called to the driver once to get the
+  // driver header.  Map the supplied targetDrive to a unit number and call the driver
+  // again to get the unit data.
+
+  uint8_t targetUnit = (TargetDriveLetter + 'A' - 1) - CDROM_First_Letter;
+  
+  typedef struct {
+    uint8_t         command;
+    Net_data_t far *net_data;
+    Unit_t     far *unit;
+  } ioctl_data_t;
+
+  ioctl_data_t ioctl_data;
+  ioctl_data.command = 129;
+
+  ioctl_data_t far **p = (ioctl_data_t far **)MK_FP(FP_SEG(&ioctl_data), FP_OFF(&ioctl_data));
+
+  ReqHdr_IOCTL_Read_MSCDEX_t getUnitAddr_rh;
+
+  getUnitAddr_rh.rh.len = 18;
+  getUnitAddr_rh.rh.unitCode = targetUnit;
+  getUnitAddr_rh.rh.command = 3;
+  getUnitAddr_rh.rh.status = 0;
+  getUnitAddr_rh.mediaDesc = 0;
+  getUnitAddr_rh.buf = (uint8_t far *)p;
+
+
+  #ifdef NETCD_DEBUG
+  printf( "getCDRomUnit: Current stack segment: %02X\n", FP_SEG(&ioctl_data) );
+  printf( "getCDRomUnit: User buffer address: %04X:%04X\n", FP_SEG(&(getUnitAddr_rh.buf)), FP_OFF(&(getUnitAddr_rh.buf)) );
+  #endif
+
+  callStrategy( &getUnitAddr_rh );
+  callInterrupt( );
+
+  if ( getUnitAddr_rh.rh.status != 0x0100 ) {
+    printf( "NETCD000: Failed to get unit data area.\n" );
+    return NULL;
+  }
+
+  return ioctl_data.unit;
+}
+
+
+Unit_t far * getCurrUnit_block( uint8_t targetDrive ) {
 
   // We use IOCTL to get a pointer to the net_data structure and the unit the
   // user wants to manipulate.
@@ -305,27 +609,93 @@ int main( int argc, char *argv[] ) {
     exit(1);
   }
 
-  // Copy the two pointers to globals for convenience.
-  net_data = ioctl_data.net_data;
-  curr_unit = ioctl_data.unit;
-
-
-  // Look for our eye catcher before the NetData structure to verify
-  // that we have found the driver and NetData structure.  This is more
-  // than just an eye catcher; the major and minor version number are embedded
-  // in it too.  At some point we'll need another error message for a version
-  // mismatch.
-
-  char far *v = ((char far *)net_data) - sizeof(Signature);
-  bool match = true;
-  for (int i=0; i<sizeof(Signature); i++) {
-    if (v[i] != Signature[i]) match = false;
+  uint8_t far *v = ((uint8_t far *)net_data) - sizeof(Signature);
+  if ( checkSignature( v ) == false ) {
+    puts( "Error: Version mismatch between this program and the NetDrive device driver." );
+    exit(1);
   }
 
-  if (match == false) {
-    puts( "Error: Version mismatch between this program and the NetDrive device driver." );
-      exit(1);
+  return ioctl_data.unit;
+}
+
+
+
+
+static char *CopyrightMsg = "mTCP NetDrive by M Brutman (mbbrutman@gmail.com) (C)opyright 2008-2026\nVersion: " __DATE__ "\n\n";
+
+int main( int argc, char *argv[] ) {
+
+  printf( CopyrightMsg );
+
+  parseArgs( argc, argv );
+
+  DetectedCPU = getCPUType( );
+
+
+  // Find our shared data area so we can get the count of block and cdrom devices.
+
+  net_data = findNetDriveFromDPBList( );
+  if ( net_data == NULL ) {
+    net_data = findNetDriveFromFilename( );
+    if ( net_data == NULL ) {
+      puts( "Error: NetDrive is not loaded." );
+      exit( 1 );
     }
+  }
+
+  if (net_data->cdrom_units) {
+
+    // If we have cdrom devices we need to do extra work to get the first drive letter.
+    // This will fail if MSCDEX is not present or didn't use NETCD000.
+    CDROM_First_Letter = getFirstCDRomDriveLetter( net_data );
+
+    // These might be needed later when we want to get the unit number for a cdrom.
+    // The segment comes straight from our pointer.  The offsets have to be read through the pointer.
+    uint8_t far *driverHeader = (uint8_t far *)MK_FP( FP_SEG(net_data), 0 );
+    NetDrive_cdrom_strategy = MK_FP( FP_SEG(driverHeader), ((uint16_t far *)driverHeader)[3] );
+    NetDrive_cdrom_interrupt = MK_FP( FP_SEG(driverHeader), ((uint16_t far *)driverHeader)[4] );
+
+    if (Verbose) {
+      #ifdef NETCD_DEBUG
+      printf( "NETCD000: STRATEGY: %04X:%04X, INTERRUPT: %04X:%04X\n",
+              FP_SEG(NetDrive_cdrom_strategy), FP_OFF(NetDrive_cdrom_strategy),
+              FP_SEG(NetDrive_cdrom_interrupt), FP_OFF(NetDrive_cdrom_interrupt) );
+      #endif
+    }
+
+  }
+
+  // If TargetDriveLetter was set tell us what it is and set curr_unit.
+
+  if ( TargetDriveLetter ) {
+
+    if (net_data->block_units) {
+      if ( TargetDriveLetter + 'A' - 1 >= net_data->firstDriveLetter && TargetDriveLetter + 'A' - 1 < net_data->firstDriveLetter + net_data->block_units ) {
+        if ( Verbose ) printf("Target drive %c: is a block device.\n", TargetDriveLetter + 'A' - 1);
+        BlockDevice = true;
+        curr_unit = getCurrUnit_block( TargetDriveLetter );
+      }
+    }
+    if ( (BlockDevice == false) && (net_data->cdrom_units > 0) && (CDROM_First_Letter > 0) ) {
+      if ( (TargetDriveLetter + 'A'- 1) >= CDROM_First_Letter && (TargetDriveLetter + 'A' - 1) < CDROM_First_Letter + net_data->cdrom_units ) {
+        if ( Verbose ) printf("Target drive %c: is a cdrom device.\n", TargetDriveLetter + 'A' - 1);
+        CdromDevice = true;
+        curr_unit = getCurrUnit_cdrom( TargetDriveLetter );
+      }
+    } 
+    if ( BlockDevice == false && CdromDevice == false ) {
+      printf("Target drive %c: is not a NetDrive device.\n", TargetDriveLetter + 'A' - 1);
+      if ( (net_data->cdrom_units > 0) && (MSCDEX_found == false) ) {
+        puts("Did you forget to load MSCDEX? We couldn't find it.");
+      }
+      puts("");
+
+    }
+
+  }
+
+
+
 
   if ( Verbose ) {
     printf( "NetDrive device opened, IOCTL_read data: %04X:%04X %04X:%04X\n\n",
@@ -357,6 +727,8 @@ int main( int argc, char *argv[] ) {
     doStatus( );
     return 0;
   }
+
+  if ( curr_unit == NULL ) exit(1);
 
 
   // For most remaining operations we are going to be using the nework
@@ -621,30 +993,30 @@ int sendMsgAndWait( Operation_t op, int16_t payloadLen, char *msgName, int opTim
 
 
 
-static char firstDrive[] = "A:";
-
 void doStatus( void ) {
 
-  uint8_t far *units_p = (uint8_t far *)MK_FP(FP_SEG(net_data), 0x0A);
+  Unit_t far *unitStart = (Unit_t far *)(MK_FP(FP_SEG(net_data), net_data->unit_start_offset ));
 
-  Unit_t far *unitStart = (Unit_t far *)(MK_FP(FP_SEG(net_data), net_data->unit_start_offset));
+  printf( "Config: Block units: " );
 
-
-  // If we know the first drive letter use it.  Otherwise for DOS 2.x
-  // we can derive it based on the drive letter the user passed in and
-  // the pointer to the per-unit data obtained from the IOCTL call.
-  // Clever, eh?
-
-  firstDrive[0] = net_data->firstDriveLetter;
-  if ( firstDrive[0] == 0 ) {
-    // Figure out the starting drive letter
-    int precedingUnits = curr_unit - unitStart;
-    firstDrive[0] = (TargetDriveLetter - precedingUnits) - 1 + 'A';
+  if ( net_data->block_units == 0 ) {
+    printf( "(None)" );
+  } else {
+    printf( "(%u) %c: to %c:", net_data->block_units, net_data->firstDriveLetter, net_data->firstDriveLetter + net_data->block_units - 1 );
   }
 
-  printf( "NetDrive units: %u, First drive letter: %s\n\n", *units_p, firstDrive );
+  printf( ", CDROM units: " );
+  if ( net_data->cdrom_units == 0 ) {
+    puts( "(None)\n" );
+  } else {
+    if ( CDROM_First_Letter == 0 ) {
+      printf( "(%u) Not assigned; run MSCDEX\n\n", net_data->cdrom_units );
+    } else {
+      printf( "(%u) %c: to %c:\n\n", net_data->cdrom_units, CDROM_First_Letter, CDROM_First_Letter + net_data->cdrom_units - 1 );
+    }
+  }
 
-  if (net_data->pkt_drv_int == 0) {
+  if (net_data->connectedCount == 0) {
     puts( "No connected drives." );
     return;
   }
@@ -668,24 +1040,29 @@ void doStatus( void ) {
           net_data->count_arp_resp, net_data->count_pkt_send_errors );
 
   puts( "#: Server address, Session number, Remote Image, Blks In, Blks Out, Retries\n" );
-  for (int i=0; i < *units_p; i++ ) {
+  for (int i=0; i < net_data->cdrom_units + net_data->block_units; i++ ) {
 
     // The driver only holds 40 chars, so that's all we're going to get here
     // even though we might have sent up to 80 chars to the server.
     char tmpDriveName[DRIVE_NAME_MAXLEN];
     copyStr( tmpDriveName, unitStart[i].remoteName, DRIVE_NAME_MAXLEN);
 
-    char letter = firstDrive[0] + i;
+    char letter;
+
+    if ( i < net_data->block_units ) {
+      letter = net_data->firstDriveLetter + i;
+    } else {
+      letter = (i - net_data->block_units) + CDROM_First_Letter;
+    }
 
     if (unitStart[i].session != 0) {
+
       printf( "%c: %u.%u.%u.%u:%u, %5u, %s %s, %lu, %lu, %lu\n", letter,
             unitStart[i].server_ip[0], unitStart[i].server_ip[1],
             unitStart[i].server_ip[2], unitStart[i].server_ip[3],
             unitStart[i].server_port, unitStart[i].session, tmpDriveName,
             unitStart[i].readonly?"(RO)":"(RW)",
             unitStart[i].blocks_read, unitStart[i].blocks_written, unitStart[i].retries);
-    } else {
-      printf( "%c: (Not connected)\n", letter);
     }
 
   }
@@ -961,11 +1338,17 @@ void doConnect( void ) {
   // Setup the parts of the packet unique to this command
   ConnectPayload_t *p = (ConnectPayload_t *)&(OutgoingCmdPkt.payload);
   copyEth(p->macAddr, local_my_mac);
-  p->clientType = 1;
-  p->blockSize = 512;
   uint16_t dosv = dosVersion( );
   sprintf(p->osString, "DOS %d.%d", (dosv & 0xff), (dosv >> 8));
   strcpy(p->remoteImage, TargetDriveName);
+
+  p->blockSize = 512;
+  if ( BlockDevice ) {
+    p->clientType = 1;
+  } else {
+    p->clientType = 2;
+  }
+
 
   // We include the terminating nul on the drive image name just to be consistent.
   int payloadLen = sizeof(EthAddr_t) + 2 + 2 + OS_STRING_MAXLEN + strlen(TargetDriveName) + 1;
@@ -1023,31 +1406,40 @@ void doConnect( void ) {
   copyStr( curr_unit->remoteName, TargetDriveName, DRIVE_NAME_MAXLEN_DRVSIDE );
 
 
-  // Before we copy the BPB see if we need to fix it up for DOS 1.x 160K or 320K diskettes.
-  // Our fake BPBs work for for all versions of DOS, except chkdsk on DOS 5.x and up fails
-  // with an invalid media type error.
-
   Connect_Resp_t *connectResp = (Connect_Resp_t *)ReceivedCmdPkt_OptPayload;
 
-  if (connectResp->bpb_u.bpb.bytesPerSector != 512) {
-    if ( (connectResp->filesize == 160*1024ul) && (connectResp->mediaDesc == 0xfe)) {
-      printf( DOS_11_BPB_formatStr, 160 );
-      memcpy(connectResp->bpb_u.bpbBytes, &DOS_1_160KB, sizeof(BPB_t));
-    } else if ( (connectResp->filesize == 320*1024ul) && (connectResp->mediaDesc == 0xff)) {
-      printf( DOS_11_BPB_formatStr, 320 );
-      memcpy(connectResp->bpb_u.bpbBytes, &DOS_1_320KB, sizeof(BPB_t));
+  if ( BlockDevice ) {
+
+    // Before we copy the BPB see if we need to fix it up for DOS 1.x 160K or 320K diskettes.
+    // Our fake BPBs work for for all versions of DOS, except chkdsk on DOS 5.x and up fails
+    // with an invalid media type error.
+
+    if (connectResp->client_u.c1.bpb_u.bpb.bytesPerSector != 512) {
+      if ( (connectResp->filesize32 == 160*1024ul) && (connectResp->client_u.c1.mediaDesc == 0xfe)) {
+        printf( DOS_11_BPB_formatStr, 160 );
+        memcpy(connectResp->client_u.c1.bpb_u.bpbBytes, &DOS_1_160KB, sizeof(BPB_t));
+      } else if ( (connectResp->filesize32 == 320*1024ul) && (connectResp->client_u.c1.mediaDesc == 0xff)) {
+        printf( DOS_11_BPB_formatStr, 320 );
+        memcpy(connectResp->client_u.c1.bpb_u.bpbBytes, &DOS_1_320KB, sizeof(BPB_t));
+      }
     }
-  }
 
-  // Copy the BPB for this remote drive.
-  for ( int i=0; i<sizeof(BPB_t); i++ ) {
-    curr_unit->BPB[i] = connectResp->bpb_u.bpbBytes[i];
-  }
+    // Copy the BPB for this remote drive.
+    for ( int i=0; i<sizeof(BPB_t); i++ ) {
+      curr_unit->BPB[i] = connectResp->client_u.c1.bpb_u.bpbBytes[i];
+    }
 
-  // Prevent accidents and mark it read only even if the server is the one that
-  // indicated it was read only.  This will keep writes from ever being sent.
-  if ( (ReadOnly == true) || (connectResp->flags == 0x01) ) {
+    // Prevent accidents and mark it read only even if the server is the one that
+    // indicated it was read only.  This will keep writes from ever being sent.
+    if ( (ReadOnly == true) || (connectResp->flags == 0x01) ) {
+      curr_unit->readonly = 1;
+    }
+
+  } else {
+
+    curr_unit->media_check_value = 0xff;
     curr_unit->readonly = 1;
+
   }
 
 
@@ -1076,12 +1468,19 @@ void doConnect( void ) {
 
   curr_unit->readahead_delay = 0;
 
-  // The user specifies this in KB, we use blocks in the device driver.
-  if ( maxWriteParm == -1 ) {
-    curr_unit->max_write_size = 32 * 2;
-  } else {
-    curr_unit->max_write_size = maxWriteParm * 2;
+  if ( BlockDevice ) {
+    // The user specifies this in KB, we use blocks in the device driver.
+    if ( maxWriteParm == -1 ) {
+      curr_unit->max_write_size = 32 * 2;
+    } else {
+      curr_unit->max_write_size = maxWriteParm * 2;
+    }
   }
+
+  if ( CdromDevice ) {
+    curr_unit->volume_size = connectResp->client_u.c2.blocks;
+    copyBytes( curr_unit->leadout, connectResp->client_u.c2.leadout, 4 );
+  };
 
 
   if ( Timer_modeDetector( ) == 2 ) {
@@ -1103,34 +1502,41 @@ void doConnect( void ) {
   connectNetDriveToPD( );
 
 
-  // Set the media changed flag and do a fake operation against the FAT to get
-  // DOS to notice the change and request the new BPB.
-  fakeStat( );
 
+  if ( BlockDevice ) {
 
-  // Messages come last ...
+    // Set the media changed flag and do a fake operation against the FAT to get
+    // DOS to notice the change and request the new BPB.
+    fakeStat( );
 
-  printf( "Drive size: %lu, Media descriptor byte from FAT: %02X\n",
-          connectResp->filesize, connectResp->mediaDesc );
+    printf( "Drive size: %lu, Media descriptor byte from FAT: %02X\n",
+            connectResp->filesize32, connectResp->client_u.c1.mediaDesc );
 
-  if ( ReadOnly == true ) {
-    puts( "Readonly option found, writes will be blocked by the device driver." );
+    if ( ReadOnly == true ) {
+      puts( "Readonly option found, writes will be blocked by the device driver." );
+    } else {
+
+      switch ( connectResp->flags ) {
+
+        case 0x01: {
+          puts( "Warning: Read only image detected, writes will fail." );
+          curr_unit->readonly = 1;
+          break;
+        }
+
+        case 0x02:
+        case 0x03: {
+          puts( "Session write overlay is turned on; writes will not persist." );
+          break;
+        }
+      }
+
+    }
+
   } else {
 
-    switch ( connectResp->flags ) {
-
-      case 0x01: {
-        puts( "Warning: Read only image detected, writes will fail." );
-        curr_unit->readonly = 1;
-        break;
-      }
-
-      case 0x02:
-      case 0x03: {
-        puts( "Session write overlay is turned on; writes will not persist." );
-        break;
-      }
-    }
+    printf( "Drive size: %llu, blocks: %lu\n",
+            connectResp->client_u.c2.filesize64, connectResp->client_u.c2.blocks );
 
   }
 
@@ -1141,17 +1547,27 @@ void doConnect( void ) {
     printf("pass-through driver available at 0x%X\n", Utils::getPacketInt2() );
   }
 
-  if ( ( readAheadParm == -1 ) || ( maxWriteParm == -1 ) ) {
-    puts("");
-  }
 
-  printf("Max read-ahead: %uKB, Max write size: %uKB, Send Delay: %u.%ums%\n",
-         curr_unit->max_readahead/2, curr_unit->max_write_size/2,
-         net_data->pkt_send_delay/10, net_data->pkt_send_delay%10);
+  if ( BlockDevice ) {
 
-  if ( ( readAheadParm == -1 ) || ( maxWriteParm == -1 ) ) {
-    puts("One of those values was auto selected or is a default.  Use the -mra, -mws\n"
-         "and -sd options to set better values for this connected image.");
+    if ( ( readAheadParm == -1 ) || ( maxWriteParm == -1 ) ) {
+      puts("");
+    }
+
+    printf("Max read-ahead: %uKB, Max write size: %uKB, Send Delay: %u.%ums%\n",
+           curr_unit->max_readahead/2, curr_unit->max_write_size/2,
+           net_data->pkt_send_delay/10, net_data->pkt_send_delay%10);
+
+    if ( ( readAheadParm == -1 ) || ( maxWriteParm == -1 ) ) {
+      puts("One of those values was auto selected or is a default.  Use the -mra, -mws\n"
+           "and -sd options to set better values for this connected image.");
+    }
+
+  } else {
+
+    printf( "Detected CPU class: %s, Max read-ahead set to: %u KB %s\n",
+            CpuStrings[DetectedCPU], curr_unit->max_readahead/2,
+            (readAheadParm == -1 ? "(Auto)" : "(Set by user)") );
   }
 
   return;
@@ -1188,7 +1604,7 @@ void doDisconnect( void ) {
   // and will use that for the message to the server.)
   curr_unit->session = 0;
   net_data->connectedCount--;
-  fakeStat( );
+  if ( BlockDevice ) fakeStat( );
   puts( "Drive letter disconnected." );
 
 
@@ -1525,9 +1941,9 @@ char *HelpText =
   "netdrive [-v] <command> <parameters>\n"
   "\n"
   "Commands:\n"
-  "  connect <ipaddr:port> <image_name> <N:> [-ro] [more connect options]\n"
+  "  connect <ipaddr:port> <image_name> <N:> [connect options]\n"
   "  disconnect <N:>\n"
-  "  status <N:>\n"
+  "  status\n"
   "\n"
   "Checkpoint commands: (Available on journaled drive images)\n"
   "  list_cp <N:>\n"
@@ -1541,10 +1957,11 @@ char *HelpText =
 
 char *ExtendedHelp =
 
-"More connect options:\n"
+"Connect options and advanced commands:\n"
 "\n"
-"  connect <ipaddr:port> <image_name> <N:> [-ro] [more connect options]\n"
+"  connect <ipaddr:port> <image_name> <N:> [connect options]\n"
 "\n"
+"  -ro       Treat the drive as read-only (overrides what the server says)\n"
 "  -mra <n>  Set read-ahead for the drive in KB (range 0 to 64)\n"
 "  -mws <n>  Set max write size for the drive in KB (range 1 to 32)\n"
 "  -sd <n>   Set back-to-back packet send delay. Use \"auto\" or milliseconds\n"
@@ -1554,7 +1971,9 @@ char *ExtendedHelp =
 "\n"
 "  set_max_ra <N:> <n>       Set max read-ahead (similar to -mra above)\n"
 "  set_max_ws <N:> <n>       Set max write size (similar to -mws above) \n"
-"  set_send_delay <N:> <n>   Set send delay (similar to -sd above)\n";
+"  set_send_delay <N:> <n>   Set send delay (similar to -sd above)\n"
+"\n"
+"Setting the max write size or send delay is ignored for CDROM devices.\n";
 
 
 
@@ -1703,8 +2122,7 @@ void parseArgs( int argc, char *argv[] ) {
 
   else if ( (stricmp(argv[argIndex], "status") == 0) || (stricmp(argv[argIndex], "s") == 0) ) {
     argIndex++;
-    if ( argIndex == argc ) usage( );
-    getDriveNumber( argv[argIndex] );
+    if ( argIndex != argc ) getDriveNumber( argv[argIndex] );
     Operation = 3;
   }
 

@@ -114,3 +114,18 @@ rh_input           ends
 ; supply that field.
 
 
+
+; Read Long (Cmd 128, MSCDEX only)
+
+read_long          struc
+  read_long_rh       db size rh dup (?)
+  read_long_amode    db          ?
+  read_long_buf_off  dw          ?
+  read_long_buf_seg  dw          ?
+  read_long_count    dw          ?
+  read_long_lba      dd          ?
+  read_long_rmode    db          ?
+  read_long_isize    db          ?
+  read_long_iskip    db          ?
+read_long          ends
+

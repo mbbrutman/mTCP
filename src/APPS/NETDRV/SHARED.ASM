@@ -32,12 +32,16 @@
 ; 02 - Add support for multiple drive letters. (Feb 2024)
 ; 03 - Added a field for the simulated packet driver software interrupt. (Sept 2024)
 ; 04 - Further read-ahead work: Add an MTU, etc.
+; 05 - Extensions for NetCD
 
-SHARED_DATA_VERSION equ         4
+SHARED_DATA_VERSION equ         5
 
 
 ; Network control data structure and per-unit data.  These are shared with
 ; the command line tool and need to stay synchronized with it.
+;
+; NetCD does not use unit_media_check, unit_bpb,
+; unit_ra_delay, unit_max_write_size, unit_blocks_written
 
 unit_data           struc
 unit_media_check    db          ?               ; 0 (unknown), 1 (no change) or 0xff (changed)
@@ -53,42 +57,47 @@ unit_max_readahead  db          0               ; Max read-ahead desired in bloc
 unit_ra_delay       db          0               ; Desired Delay time in millisconds between RA blocks
 unit_max_write_size db          0               ; Max write size in blocks
                     dw          ?
+unit_vol_size       dd          ?               ; NetCD only: Volume size in 2K blocks
+unit_leadout        dd          ?               ; NetCD only: Lead out in f/s/m format
 unit_blocks_read    dd          ?
 unit_blocks_written dd          ?
 unit_blocks_retries dd          ?
 unit_data           ends
 
 
-
+; NetCD does not use net_shim_off, net_first_letter, net_connected_cnt, net_pkt_drv_int2,
+; net_user_send_dly, net_pkt_send_dly. (Yet ...)
 
 net_data           struc
 
-net_segment        dw          ?               ; (ReadOnly) Our code segment
-net_receiver_off   dw          ?               ; (ReadOnly) Packet receiver function offset
-net_shim_off       dw          ?               ; (ReadOnly) Packet driver shim offset
-net_int_inst_off   dw          ?               ; (ReadOnly) Interrupt instruction offset
-net_units_start    dw          ?               ; (Readonly) Offset to unit specific data
-net_first_letter   db          ?               ; (ReadOnly) Not valid for DOS 2.x
-net_connected_cnt  db          ?               ; How many drives are connected?
+net_segment        dw          0               ; (ReadOnly) Our code segment
+net_receiver_off   dw          0               ; (ReadOnly) Packet receiver function offset
+net_shim_off       dw          0               ; (ReadOnly) Packet driver shim offset
+net_int_inst_off   dw          0               ; (ReadOnly) Interrupt instruction offset
+net_units_start    dw          0               ; (Readonly) Offset to unit specific data
+net_first_letter   db          0               ; (ReadOnly) Not valid for DOS 2.x
+net_cdrom_units    db          0               ; (ReadOnly) Number of CD-ROM units
+net_block_units    db          0               ; (ReadOnly) Number of NetDrive units
+net_connected_cnt  db          0               ; How many drives are connected?
 
 ; NETDRIVE.EXE wipes everything after this
 
-net_pkt_drv_hndl   dw          ?               ; Packet driver handle
-net_pkt_drv_int    db          ?               ; Packet driver software interrupt
-net_pkt_drv_int2   db          ?               ; Shim software interrupt
+net_pkt_drv_hndl   dw          0               ; Packet driver handle
+net_pkt_drv_int    db          0               ; Packet driver software interrupt
+net_pkt_drv_int2   db          0               ; Shim software interrupt
                    db          0
-net_pkt_recv_on    db          ?               ; Are we receiving packets
-net_pkt_timeout    dw          ?               ; Timeout threshold
-net_pkt_retries    dw          ?               ; How many attempts
+net_pkt_recv_on    db          0               ; Are we receiving packets
+net_pkt_timeout    dw          0               ; Timeout threshold
+net_pkt_retries    dw          0               ; How many attempts
 
-net_my_mtu         dw          ?               ; MTU for this network
-net_my_ip          db          4 dup(?)        ; My IP address
-net_my_port        dw          ?               ; My UDP port number
-net_my_mac         db          6 dup(?)        ; MAC address of this machine
+net_my_mtu         dw          0               ; MTU for this network
+net_my_ip          db          4 dup(0)        ; My IP address
+net_my_port        dw          0               ; My UDP port number
+net_my_mac         db          6 dup(0)        ; MAC address of this machine
 
-net_one_10th_ms    dw          ?               ; 8253 counter difference for 1/10 ms.
-net_user_send_dly  dw          0
-net_pkt_send_dly   dw          0
+net_one_10th_ms    dw          0               ; 8253 counter difference for 1/10 ms.
+net_user_send_dly  dw          0               ; User specified back-to-back packet send delay in tenths of a ms.
+net_pkt_send_dly   dw          0               ; Computed send delay, unless forced to a value by the user.
 
 net_c_r_total      dd          0               ; Total packets received
 net_c_r_our_mac    dd          0               ; Packets sent to our MAC address

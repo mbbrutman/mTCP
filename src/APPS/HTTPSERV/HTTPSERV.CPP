@@ -695,7 +695,10 @@ int main( int argc, char *argv[] ) {
       Dns::drivePendingQuery( );
       #endif
 
-      if ( CtrlBreakDetected ) Shutdown = 2;
+      if ( CtrlBreakDetected ) {
+        CtrlBreakDetected = 0;
+        addToScreen( MSG_NORM, "Ctrl-Break detected. Use Alt-X twice to shut down.\n" );
+      }
 
       if ( biosIsKeyReady( ) ) {
 

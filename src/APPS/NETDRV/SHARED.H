@@ -33,7 +33,7 @@
 // The device driver side doesn't hold as much but it's not needed.
 #define DRIVE_NAME_MAXLEN_DRVSIDE    (40)
 
-#define SHARED_DATA_VERSION (4)
+#define SHARED_DATA_VERSION (5)
 
 typedef struct {
   uint8_t   media_check_value;                     // 0 (unknown), 1 (no change), or 0xff (changed)
@@ -49,6 +49,8 @@ typedef struct {
   uint8_t   readahead_delay;                       // Desired Delay time in millisconds between RA blocks
   uint8_t   max_write_size;                        // Maximum write size in blocks.
   uint16_t  pad;
+  uint32_t  volume_size;                           // Volume size in 2KB blocks
+  char      leadout[4];                            // Leadout in Redbook f/m/s format
   uint32_t  blocks_read;                           // Stats: blocks read
   uint32_t  blocks_written;                        // Stats: blocks written
   uint32_t  retries;                               // Stats: commands retried
@@ -80,6 +82,8 @@ typedef struct {
   uint16_t  intInstOffset;           // Interrupt instruction offset
   uint16_t  unit_start_offset;       // Offset from the driver start to the unit array
   char      firstDriveLetter;        // First drive letter, 0 if unknown (DOS 2.x)
+  uint8_t   cdrom_units;
+  uint8_t   block_units;
 
 
   // Shared fields

@@ -78,7 +78,7 @@ extern uint16_t dosVersion( void );
 #pragma aux dosVersion = \
   "push bx"              \
   "push cx"              \
-  "mov ah,0x30"          \
+  "mov ax,0x3000"        \
   "int 0x21"             \
   "pop cx"               \
   "pop bx"               \

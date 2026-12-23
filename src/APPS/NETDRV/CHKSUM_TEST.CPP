@@ -48,6 +48,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "asminc.h"
 #include "types.h"
 #include "Arp.h"
 #include "Ip.h"
@@ -61,38 +62,6 @@
 
 uint8_t  TargetDriveLetter = 0;                      // A=1, B=2, C=3, ... (0 is invalid)
 
-#if defined(__SMALL__) || defined(__MEDIUM__)
-
-extern uint16_t ioctl_read( uint8_t handle, uint16_t len, void far * buf);
-#pragma aux ioctl_read = \
-  "mov ax, ss"           \
-  "mov ds, ax"           \
-  "mov ax, 4404h"        \
-  "int 21h"              \
-  "jnc ioctl_read1"      \
-  "mov ax, 0"            \
-  "ioctl_read1:"         \
-  parm [bl] [cx] [dx]    \
-  modify [ax]            \
-  value  [ax];
-
-#else
-
-extern uint16_t ioctl_read( uint8_t handle, uint16_t len, void far * buf);
-#pragma aux ioctl_read = \
-  "mov ax, 4404h"        \
-  "int 21h"              \
-  "jnc ioctl_read1"      \
-  "mov ax, 0"            \
-  "ioctl_read1:"         \
-  parm [bl] [cx] [ds dx] \
-  modify [ax]            \
-  value  [ax];
-
-#endif
-
-
-
 
 
 Net_data_t far *net_data;
@@ -103,12 +72,12 @@ void doTest( void );
 
 // Signature to verify we have found the NetData structure in memory.
 // The last two bytes are the major and minor revision numbers.
-static const char Signature[] = {'N', 'E', 'T', 'D', 'R', 'I', 'V', 'E', 0x00, 0x04};
+static const char Signature[] = {'N', 'E', 'T', 'D', 'R', 'I', 'V', 'E', 0x00, SHARED_DATA_VERSION};
 
 
 int main( int argc, char *argv[] ) {
 
-  puts( "mTCP Netdrive Checksum routine test code, (C)opyright 2008-2026 M Brutman\n" );
+  puts( "mTCP Netdrive Checksum routine test code, (C)opyright 2008-2026 M Brutman\nVersion: " __DATE__ "\n" );
 
   if ( argc < 2 ) {
     puts("Specify a NetDrive drive letter so the test can call the device driver.");
@@ -173,7 +142,7 @@ int main( int argc, char *argv[] ) {
 }
 
 
-uint8_t tp[4096+100];
+uint8_t tp[8192+100];
 
 
 
@@ -220,7 +189,8 @@ void doTest( void ) {
   puts( "\nPress a key to stop." );
 
   uint32_t tests = 0;
-  uint32_t largestPayload = 0;
+  unsigned int largestPayload = 0;
+  unsigned int smallestPayload = 8192;
 
   while ( 1 ) {
 
@@ -230,13 +200,16 @@ void doTest( void ) {
 
     tests++;
 
-    // Generate random crap in the packet
+    // Generate random data in the packet.  Things like IP options length,
+    // data length, etc.  have to be valid values.   The protocol is always
+    // UDP.  But everything else should be random.
 
     int ip_options_len = (rand( ) % 5) * 4;
-    int udp_payload_len = rand( ) % 4096 + 1;
+    int udp_payload_len = rand( ) % 8192 + 1;
     int total_len = 20 + 8 + ip_options_len + udp_payload_len;
 
     if ( largestPayload < udp_payload_len ) largestPayload = udp_payload_len;
+    if ( smallestPayload > udp_payload_len ) smallestPayload = udp_payload_len;
 
     // printf( "IP options len: %d, UDP len: %d\n", ip_options_len, udp_payload_len );
 
@@ -318,8 +291,9 @@ void doTest( void ) {
 
   }
 
-  printf("Tests executed: %ld\n", tests);
-  printf("Largest UDP payload: %u bytes\n", largestPayload);
+  printf("Tests successfully executed: %ld\n", tests);
+  printf("Smallest UDP payload tested: %u bytes\n", smallestPayload);
+  printf("Largest UDP payload tested:  %u bytes\n", largestPayload);
 
 }
 

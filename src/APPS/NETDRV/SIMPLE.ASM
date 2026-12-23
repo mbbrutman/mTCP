@@ -27,6 +27,7 @@
 
 
 
+
 ; UDP Testing
 ;
 ; If you add -dCHKSUM_TESTING to the wasm command line in the makefile you will
@@ -51,17 +52,32 @@ include "SHARED.ASM"
 include "SHIM.ASM"
 
 
-; ============================================================================
-;
-; Device Driver Header
-
 begin:
 
-next_dev           dd          -1
-attribute          dw          0x6002          ; Block device, IOCTL, non-IBM format, 32 bit LBAs
-strategy           dw          dev_strategy    ; Strategy routine offset
-interrupt          dw          dev_int         ; Interrupt routine offset
-unit_count         db          4               ; Supports up to 4 units.
+; ============================================================================
+;
+; NETCD000 Device Driver Header
+
+nc_dev_header      dw          nd_dev_header   ; Offset to the next header
+                   dw          -1
+nc_dev_attr        dw          0xC800          ; Character device, IOCTL, Open/Close/RM supported
+                   dw          dev_strategy    ; Strategy routine offset
+                   dw          nc_int_stub     ; Interrupt routine offset
+nc_dev_name        db          'NETCD000'      ; Default name; to be set at init time
+                   dw          0               ; reserved
+                   db          0               ; Assigned drive letter; set by MSCDEX (Do not trust)
+nc_units           db          0               ; Number of subunits supported (default = 0)
+
+
+; ============================================================================
+;
+; NETDRV Device Driver Header
+
+nd_dev_header      dd          -1              ; No further device headers.
+nd_dev_attr        dw          0x6002          ; Block device, IOCTL, non-IBM format, 32 bit LBAs
+                   dw          dev_strategy    ; Strategy routine offset
+                   dw          nd_int          ; Interrupt routine offset
+nd_unit_count      db          0               ; Placeholder for number of supported units.
                    db          'NETDRV '       ; 7 more chars, unused by block drivers
 
 
@@ -76,6 +92,8 @@ rh_seg             dw          ?               ; request header segment
 
 ; This both an eye-catcher and our version number.  It must immediately
 ; preceed the shared data area or the EXE won't be able to find it.
+; It also needs to be within 128 bytes of the start of the segment in
+; case we need to scan for it.
 
                    db          'NETDRIVE', 0x00, SHARED_DATA_VERSION
 shared_data        net_data    <>
@@ -86,13 +104,13 @@ pkt_dbg1           dw          0
 pkt_dbg2           dw          0
 
 
-
 ; Currently executing (or last command)
 ;
 ; DOS reads and writes are executed by breaking them up into smaller network
 ; reads and writes.  These variables keep the state of the current command
 ; execution.
 
+                   even
                    db          'COMMAND '
 cmd_op             db          ?               ; operation (our protocol)
 cmd_result         db          ?               ; Result code from server
@@ -116,22 +134,18 @@ local_user_seg     dw         ?                ; Local copy of cmd_user_buf_seg.
 fragment_offset    dw         ?                ; Fragment offset of the next packet. (Multiples of 8 bytes)
 output_udp_len     dw         ?                ; Length of the entire UDP payload; sent in the UDP header.
 partial_chksum     dw         ?                ; NetDrive command and NetDrive payload checksum
-
 paras_to_send      dw         ?                ; Paragraphs (16 byte chunks) left to send.
 paras_this_pkt     dw         ?                ; Paragraphs going into the next outgoing packet.
 
 
 ; Misc networking stuff: IP and ARP housekeeping
 
+                   even
+                   db          'IP & ARP'
 ip_ident           dw          ?               ; IP ident; increases each time we send a packet
-sendAttempts       db          ?               ; How many attempts to make when pushing a packet out
-                   db          ?               ; Padding
-
-                   db          'ARP DATA'
 arp_pending        db          0               ; Is there a pending ARP request to respond to?
-                   db          0               ; Padding
-
-eth_broadcast      db          0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
+sendAttempts       db          ?               ; How many attempts to make when pushing a packet out
+eth_broadcast      db          6 dup(0xff)     ; The Ethernet broadcast address.
 
 
 ; Timer
@@ -144,8 +158,8 @@ eth_broadcast      db          0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
                    db          'TIMER   '
 timerOrigInt       dd          ?               ; Original interrupt vector before we hooked it
 countdownTimer     dw          0               ; Use for detecting timeouts
-
 delayParm          dw          0               ; Parameter for the delay routine.
+
 
 ; Packet driver shim stuff
 
@@ -188,10 +202,12 @@ stack_seg_dosint   dw          ?
                    db          0
 stack_top_dosint   equ         $-2
 
+; Stack switching
+;
+; Order is important - always update SS first, then SP to take advantage of
+; the x86 deferring interrupts until after SP is updated.
 
 switchToStack macro stackname:REQ
-  ; Order is important - always update SS first, then SP to take advantage of
-  ; the x86 deferring interrupts until after SP is updated.
   push ax
   mov cs:stack_seg_&stackname, ss
   mov cs:stack_ptr_&stackname, sp
@@ -200,10 +216,7 @@ switchToStack macro stackname:REQ
   mov sp, OFFSET stack_top_&stackname
 endm
 
-
 switchFromStack macro stackname:REQ
-  ; Order is important - always update SS first, then SP to take advantage of
-  ; the x86 deferring interrupts until after SP is updated.
   mov ss, cs:stack_seg_&stackname
   mov sp, cs:stack_ptr_&stackname
   pop ax
@@ -212,12 +225,7 @@ endm
 
 ; Packet buffers
 ;
-; An incoming and outgoing packet buffer used to be statically allocated.
-; That was ok when the buffers were not large, but then the incoming
-; buffer had to grow to the full size to allow for the packet driver shim
-; code, and now the outgoing buffer also has to be full sized for streaming
-; writes.  So instead of burning the disk space for them by statically
-; allocating them, we now dynamically allocate them.
+; Packet buffers are dynamically allocated.  These variables thave their location.
 
                    even
 incoming_pkt_len   dw         ?
@@ -225,14 +233,12 @@ incoming_buf_p     dw         ?
 outgoing_buf_p     dw         ?
 
 
-
-; Tiny Ramdisk to use while a virtual drive is not connected.
-include "RAMDISK.ASM"
-
-include "READAH.ASM"
-
-include "CRC.ASM"
-include "FLETCHER.ASM"
+; Data and code includes
+;
+include "RAMDISK.ASM"                          ; NetDrive block devices
+include "CRC.ASM"                              ; NetDrive write command
+include "FLETCHER.ASM"                         ; NetDrive write command
+include "READAH.ASM"                           ; Read-ahead variables
 
 
 
@@ -244,15 +250,15 @@ include "FLETCHER.ASM"
 ; strategy routine - just saves the pointers to the request header.
 
 dev_strategy:
-  mov cs:rh_seg, es
-  mov cs:rh_off, bx
+  mov    cs:rh_seg, es
+  mov    cs:rh_off, bx
   ret
 
 
 
 ; interrupt - does the actual work on the saved request header.
 
-dev_int:
+nd_int:
 
   ; Switch to a private stack first.  We use stack3 here.
   ; Order is important - always update SS first, then SP to take advantage of
@@ -287,47 +293,48 @@ dev_int:
   ; Set a default good return code
   mov    es:[bx].rh_status, 0000h
 
-  ; Get addressability to the unit data
+  ; Get addressability to the unit data.  NetDrive block device unit data
+  ; is located before cdrom unit data.
   xor    dx, dx
   mov    dl, es:[bx].rh_unit
   mov    ax, size unit_data
   mul    dx
-  add    ax, OFFSET units_storage
+  add    ax, shared_data.net_units_start
   mov    curr_unit, ax
-
+  
   ; Jump to the appropriate command.
   mov    al, es:[bx].rh_cmd
   cmp    al, 12
-  jle    dev_int_good_cmd
+  jle    nd_int_good_cmd
 
   ; Whoops - we don't handle this one.
   mov    es:[bx].rh_status, 0x8003
-  jmp    done
+  jmp    nd_done
 
-  dev_int_good_cmd:
-  rol    al, 1                      ; Multiply by two so we can use cmdtab.
+  nd_int_good_cmd:
+  rol    al, 1                      ; Multiply by two so we can use nd_cmdtab.
   mov    ah, 0
-  mov    di, OFFSET cmdtab
+  mov    di, OFFSET nd_cmdtab
   add    di, ax
   jmp    word ptr[di]
 
-cmdtab   label  byte
-         dw     cmd_init            ;  0: Initialization
-         dw     cmd_media_check     ;  1: Media check
-         dw     cmd_get_bpb         ;  2: Build BPB
-         dw     cmd_ioctl_input     ;  3: IOCTL input
-         dw     cmd_input           ;  4: Input (read)
-         dw     done                ;  5: Char only: Non-destrutive input
-         dw     done                ;  6: Char only: Input status
-         dw     done                ;  7: Char only: Input flush
-         dw     cmd_output          ;  8: Output (write)
-         dw     cmd_output_verify   ;  9: Output with verify
-         dw     done                ; 10; Char only: Output status
-         dw     done                ; 11: Char only: Output flush
-         dw     done                ; 12: IOCTL output (not used)
+nd_cmdtab label  byte
+          dw     nd_cmd_init           ;  0: Initialization
+          dw     nd_cmd_media_check    ;  1: Media check
+          dw     nd_cmd_get_bpb        ;  2: Build BPB
+          dw     nd_cmd_ioctl_input    ;  3: IOCTL input
+          dw     nd_cmd_input          ;  4: Input (read)
+          dw     nd_done               ;  5: Char only: Non-destrutive input
+          dw     nd_done               ;  6: Char only: Input status
+          dw     nd_done               ;  7: Char only: Input flush
+          dw     nd_cmd_output         ;  8: Output (write)
+          dw     nd_cmd_output_verify  ;  9: Output with verify
+          dw     nd_done               ; 10; Char only: Output status
+          dw     nd_done               ; 11: Char only: Output flush
+          dw     nd_done               ; 12: IOCTL output (not used)
 
 
-cmd_init:
+nd_cmd_init:
 
   ; Almost all of the work, including setting the proper fields in the
   ; request header is done in the initial call.  We want as much done
@@ -345,7 +352,7 @@ cmd_init:
   mov    es, ax
   mov    bx, cs:rh_off
 
-  jmp    done
+  jmp    nd_done
 
 
 
@@ -367,17 +374,17 @@ cmd_init:
 ; media ; has changed.  It will call Get BPB which will set it to unchanged,
 ; and all is good.
 ;
-cmd_media_check:
+nd_cmd_media_check:
 
   mov    si, curr_unit
   mov    al, [si].unit_media_check
   mov    es:[bx].rh_media_return, al
-  jmp    done
+  jmp    nd_done
 
 
 ; Get BIOS Parameter Block (BPB)
 ;
-cmd_get_bpb:
+nd_cmd_get_bpb:
 
   ; Reset the unit_media_check value to unchanged.
   mov    si, curr_unit
@@ -389,33 +396,33 @@ cmd_get_bpb:
   ; If the session number is 0 we are not connected and will return a BPB
   ; for the tiny RAM disk.  If we are connected we use the real BPB for the drive.
   cmp    [si].unit_session, 0
-  jnz    cmd_get_bpb_connected
+  jnz    nd_cmd_get_bpb_connected
 
   mov    word ptr es:[bx].rh_get_bpb_bpb_off, OFFSET RamDiskBPB
-  jmp    done
+  jmp    nd_done
   
-  cmd_get_bpb_connected:
+  nd_cmd_get_bpb_connected:
   add    si, unit_bpb
   mov    word ptr es:[bx].rh_get_bpb_bpb_off, si
-  jmp    done
+  jmp    nd_done
 
 
 
 ; IOCTL input - read from the driver.
 
-cmd_ioctl_input:
+nd_cmd_ioctl_input:
 
   ; If there are less than 8 bytes to write to fail the operation.
   cmp    es:[bx].rh_ioctl_count, 8
-  jae    cmd_ioctl_input1
+  jae    nd_cmd_ioctl_input1
 
   ; Set a bad return code and leave.
   mov    es:[bx].rh_ioctl_count, 0
   mov    es:[bx].rh_status, 0x800c
-  jmp    done
+  jmp    nd_done
 
 
-  cmd_ioctl_input1:
+  nd_cmd_ioctl_input1:
 
   ; Copy two far pointers to the user buffer:
   ;  * net_data structure
@@ -443,26 +450,12 @@ cmd_ioctl_input:
   ; Write the return code (number of bytes written)
   mov    es:[bx].rh_ioctl_count, 8
 
-  jmp    done
+  jmp    nd_done
 
 
 
 
-; Input (Read) from the driver
-;
-; Perform a read.  The read will be done two sectors at a time if possible
-; for performance reasons.  Any bad return code from the server halts the
-; entire operation.
-;
-cmd_input:
-
-  mov    cmd_active, 1
-
-  ; If the packet drive is not connected use the fake ram drive area
-  mov    si, curr_unit
-  cmp    [si].unit_session, 0
-  jne    cmd_input_connected
-
+nd_read_from_ramdisk:
 
   ; Reading from the RamDisk structure
   ;
@@ -472,27 +465,18 @@ cmd_input:
   ; sectors from 64 bytes to 512 bytes; everything we need is in the first
   ; 64 bytes of a sector so we can generate zeros for the rest.
 
-  ; Get the starting LBA
-  mov    ax, es:[bx].rh_input_start
-
-  ; If this is later DOS being silly and using a 32 bit LBA for our four
-  ; sector RAM disk use the alternate location for the start LBA.
-  cmp    ax, 0xffff
-  jne    cmd_input_1
-  mov    ax, word ptr es:[bx].rh_input_hugeStart
-
-  cmd_input_1:
-
-  ; AX has the starting sector now.
+  ; Get the starting LBA.  We only need the lower 16 bits, as the RAM disk
+  ; is only 4 blocks.
+  mov    ax, WORD PTR cmd_start
 
   ; Get the sector count
-  mov    dx, es:[bx].rh_input_count
+  mov    dx, cmd_count
 
   ; Set ES:DI up to point to their target buffer
-  mov    di, es:[bx].rh_input_buf_off
-  mov    es, es:[bx].rh_input_buf_seg
+  mov    di, cmd_user_buf_off
+  mov    es, cmd_user_buf_seg
 
-  cmd_input_ramdisk_loop_top:
+  nd_read_from_ramdisk_loop_top:
 
     push   ax
 
@@ -517,308 +501,39 @@ cmd_input:
 
     inc    ax
     dec    dx
-    jnz    cmd_input_ramdisk_loop_top
+    jnz    nd_read_from_ramdisk_loop_top
 
-  jmp    cmd_input_finished_good
 
-
-  cmd_input_connected:
-  mov    cmd_op, Op_Read
-
-  call   setup_cmd_vars
-
-  ; Everything we need is in the cmd_ variables and we are done with the
-  ; RH for now.  Set ES so we can use it for our data.
-  mov    ax, cs
-  mov    es, ax
-
-
-  ; Setup outgoing UDP command header
-  ; These fields do not change even when reading multiple sectors.
-
-  mov    bx, outgoing_buf_p
-  mov    [bx].out_udp_start.pkt_nd_vers, ND_PROTOCOL_VERSION
-  mov    si, curr_unit
-  mov    ax, [si].unit_session
-  mov    [bx].out_udp_start.pkt_nd_session, ax
-  mov    [bx].out_udp_start.pkt_nd_op, Op_Read
-
-  ; Clear out other fields in the header that won't be used.  Result doesn't
-  ; need to be cleared because the server is the only thing to set it, but
-  ; I'd rather see a 0 there in the packet traces.
-  mov    [bx].out_udp_start.pkt_nd_result, 0
-  mov    [bx].out_udp_start.pkt_nd_cmdext, 0
-  
-
-  ; This is a new read from our caller in DOS.  This invalidates
-  ; previously received read-ahead data because the user buffer or
-  ; drive they are reading may have changed.  (We could check for
-  ; both and if it is an exact re-read of the same LBAs from the save
-  ; drive keep our read-ahead data, but that is not likely.)
-  ;
-  ; This has to be done with interrupts disabled because we never know
-  ; when a packet might come in and start to be processed.
-
-  pushf
-  cli
-
-  ; Invalidate the read-ahead bitmap
-  mov    di, OFFSET ra_slot_valid
-  xor    ax, ax
-  stosw
-  stosw
-  stosw
-  stosw
-  stosw
-  stosw
-  stosw
-  stosw
-  stosw
-
-
-  ; Record the current sequence number.  This will be used to filter
-  ; out delayed or old read-ahead data.  SI still has curr_unit.
-  mov    ax, [si].unit_sequence
-  mov    ra_seq_start, ax
-
-  ; Save the most current LBA start and block count issued by DOS.
-  mov    ax, word ptr cmd_start
-  mov    word ptr ra_lba_start, ax
-  mov    ax, word ptr cmd_start+2 ; High 16 bits
-  mov    word ptr ra_lba_start+2, ax
-
-  mov    ax, cmd_count
-  mov    ra_lba_count, ax
-
-  ; Save the user buffer starting address.
-  mov    ax, cmd_user_buf_off    ; User buffer offset
-  mov    ra_buf_off, ax
-  mov    ax, cmd_user_buf_seg    ; User buffer segment
-  mov    ra_buf_seg, ax
-
-  popf
-
-
-  ; Setup the loop to do multiple sectors.  Try to do two at a time
-  ; until there are one or zero left.
-
-  cmd_input_loop_top:
-  cmp    cmd_count, 0
-  jz     cmd_input_finished_good
-
-
-
-  ; Check to see if this block already arrived.  If it did the bit that
-  ; represents the block will be on.
-
-  ; Disable interrupts to prevent new blocks being received from changing things
-  ; while we are looking at them.
-  pushf
-  cli
-
-
-  ; What bit in the readahead bitmap are we looking at?
-
-  ; These are 32 bit quantities but we never have a difference that can overflow
-  ; a 16 bit counter so ignore the upper word of the counters.
-  mov    ax, word ptr cmd_start
-  sub    ax, word ptr ra_lba_start
-
-  ; If AX comes up as zero this is the first sector which we issued a read for.
-  ; That's never going to be filled in on a read-ahead, so exclude it.
-
-  cmp    ax, 0
-  jz     cmd_input_not_in_cache
-
-  cmp    ax,RA_MAX_BLOCK
-  ja     cmd_input_not_in_cache
-
-  ; Figure out which byte of ra_slot_valid to get and load it into BL
-  mov    bx, ax
-  shr    bx, 1
-  shr    bx, 1
-  shr    bx, 1
-  add    bx, OFFSET ra_slot_valid
-  mov    bl, byte ptr [bx]
-  xor    bh, bh
-
-  ; Isolate the bit in AX
-  and    ax, 0x7
-  mov    cx, ax
-  mov    ax, 1
-  shl    ax, cl
-
-  test   bx, ax
-  jz     cmd_input_not_in_cache
-
-
-  ; Bump the start LBA, decrement the count and advance the target
-  ; buffer address.
-
-  add    word ptr cmd_start, 1           ; 32 bits so add with carry.
-  adc    word ptr cmd_start+2, 0         ; Capture the carry bit.
-  add    cmd_user_buf_seg, 0x20          ; Advance 512 bytes
-  dec    cmd_count                       ; Update the number of sectors left to do.
-
-  popf                                   ; Reenable interrupts
-  jmp    cmd_input_loop_top              ; And go back to do it all again ...
-  
-
-  cmd_input_not_in_cache:
-
-  popf                                   ; Reenable interrupts
-
-
-  cmd_input_send_req:
-
-  mov    ax, shared_data.net_pkt_retries ; Reset the retry counter
-  mov    cmd_retry_count, ax 
-
-  cmd_input_loop_retry_top:
-
-
-  ; Set outgoing Sequence, Start and Count in the outgoing packet.
-  ; Also make a note of how many blocks we are requesting in this
-  ; packet.
-
-  mov    bx, outgoing_buf_p
-  mov    si, curr_unit
-
-  mov    ax, [si].unit_sequence
-  mov    [bx].out_udp_start.pkt_nd_sequence, ax
-
-  mov    ax, word ptr cmd_start
-  mov    word ptr [bx].out_udp_start.pkt_nd_start, ax
-  mov    ax, word ptr cmd_start+2
-  mov    word ptr [bx].out_udp_start.pkt_nd_start+2, ax
-
-  mov    dx, 1                           ; Doing at least one
-  cmp    cmd_count, 1
-  jz     set_outgoing_ssc_just_one
-  inc    dx                              ; Doing two.
-
-  set_outgoing_ssc_just_one:
-  mov    cmd_sectors_req, dx
-  mov    [bx].out_udp_start.pkt_nd_count, dx
-
-
-  ; Get ready to set up the outgoing packet.
-  mov    dx, UDP_ND_LEN                  ; UDP header and fixed len command header.
-
-  
-  ; Set read-ahead in the outgoing packet payload.  Only set the blocks we
-  ; intend to read and not just blindly use the full readahead count.
-  ; Also bump the packet length to reflect this additional data.
-  ; BX is still set to outgoing_buf_p.
-
-  xor    ax, ax
-  mov    al, [si].unit_max_readahead     ; si is still pointing to curr_unit.
-  mov    word ptr [bx].out_udp_start.pkt_nd_data, ax
-  mov    ax, cmd_count
-  mov    word ptr [bx].out_udp_start.pkt_nd_data+2, ax
-  xor    ax, ax
-  mov    al, [si].unit_ra_delay
-  mov    word ptr [bx].out_udp_start.pkt_nd_data+4, ax
-  add    dx, 6                           ; Add six for the read-ahead optional data
-
-
-  ; Fill in the Eth, IP, and UDP headers and send the packet.
-  ; After the packet has been sent, setup the countdown timer.
-
-  mov    cmd_resp_recved, 0
-
-
-  ; Code to replace sendUDP
-  xor    bx, bx                          ; No need to call prepIpFlags
-  call   setEthIpHeaders                 ; DX has the UDP payload length for the IP header.
-  xor    ax, ax                          ; No partial checksum computed yet.
-  call   setUdpHeader                    ; Uses AX and DX
-  mov    cx, dx                          ; DX has the UDP payload length
-  add    cx, 0x22                        ; Add the Eth and IP headers
-  call   sendPacket
-
-
-  mov    ax, shared_data.net_pkt_timeout
-  mov    countdownTimer, ax
-
-  cmd_input_spinwait:
-  ; Now spin and wait for the response
-  cmp    cmd_resp_recved, 1
-  jz     cmd_input_check_result
-
-  cmp    countdownTimer, 0
-  jnz    cmd_input_spinwait
-
-  ; Timeout ..
-  cmp    cmd_retry_count, 0
-  jz     cmd_input_timeout
-
-  ; Nothing should have moved so just go back to the top of the loop and try again.
-
-  mov    si, curr_unit
-  add    word ptr [si].unit_blocks_retries, 1
-  adc    word ptr [si].unit_blocks_retries+2, 0
-
-  dec    cmd_retry_count
-  jmp    cmd_input_loop_retry_top
-
-
-  cmd_input_check_result:
-
-  cmp    cmd_result, 0
-  jnz    cmd_input_bad_result
-
-
-  ; The last response was good.  Advance the loop variables and update the stats.
-
-  mov    si, curr_unit
-  mov    ax, cmd_sectors_req
-  add    word ptr [si].unit_blocks_read, ax
-  adc    word ptr [si].unit_blocks_read+2, 0
-
-  call   update_local_ssc                ; Update our local Sequence, Start and Count
-  jmp    cmd_input_loop_top              ; And go back to do it all again ...
-
-
-  cmd_input_finished_good:
   ; Restore rh header and segment
   ; The number of sectors read should already be in the RH.
   mov    ax, cs:rh_seg
   mov    es, ax
   mov    bx, cs:rh_off
-  jmp    done
+
+  jmp    nd_done
 
 
-  ; Bad result means we got a response, so update the sequence number.
-  ; Then continue through the timeout code because both report an error.
-  cmd_input_bad_result:
+
+nd_cmd_input:
+
+  ; Set cmd_start, cmd_user_buf, and cmd_start from request header.
+  call   nd_setup_cmd_vars
+
+  ; If the packet drive is not connected use the fake ram drive area
   mov    si, curr_unit
-  inc    [si].unit_sequence
+  cmp    [si].unit_session, 0
+  je     nd_read_from_ramdisk
 
-  cmd_input_timeout:
-  ; Restore rh header and segment
-  mov    ax, cs:rh_seg
-  mov    es, ax
-  mov    bx, cs:rh_off
-
-  ; Give them a general read fault and the number of sectors read.
-  ; Tell them it was a read fault.  Given this is a timeout it could
-  ; be a "drive not ready" too but read fault works for both timeout
-  ; and bad result.
-
-  mov    es:[bx].rh_status, 0x800b
-  mov    ax, es:[bx].rh_input_count      ; Total number of sectors -
-  sub    ax, cmd_count                   ; Sectors still left to transfer
-  mov    es:[bx].rh_input_count, ax      ; Successful sectors transfered.
-  jmp    done
+  call   network_read
+  jmp    nd_done
 
 
 
-cmd_output_verify:
+nd_cmd_output_verify:
   mov cmd_op, Op_Write_Verify
-  jmp cmd_output_common
+  jmp nd_cmd_output_common
 
-cmd_output:
+nd_cmd_output:
   mov cmd_op, Op_Write
   ; Fall through because normal writes are our fast path.
 
@@ -826,11 +541,11 @@ cmd_output:
 
 ; Output (Write) from the driver
 ;
-; Perform a write.  This is basically the same as the read, except here we
-; copy the user data first into the outgoing buffer.  As with read we try
-; to do two sectors at a time.
-;
-cmd_output_common:
+; Perform a write.  If the size of the write is 1 or 2 blocks it fits within
+; a single UDP packet.  If more than that we will send multiple packet
+; fragments as one large UDP packet that the other side will reassemble.
+
+nd_cmd_output_common:
 
   mov    cmd_active, 1
 
@@ -838,23 +553,23 @@ cmd_output_common:
   ; to the ram disk.
   mov    si, curr_unit
   cmp    [si].unit_session, 0
-  jnz    cmd_output_connected
+  jnz    nd_cmd_output_connected
 
-  jmp cmd_output_write_protect
+  jmp nd_cmd_output_write_protect
 
-  cmd_output_connected:
+  nd_cmd_output_connected:
   ; Even if we are connected we might be read-only.
   cmp    [si].unit_readonly, 0
-  jz     cmd_output_rw
+  jz     nd_cmd_output_rw
 
-  cmd_output_write_protect:
+  nd_cmd_output_write_protect:
   mov    es:[bx].rh_status, 0x8000
   mov    es:[bx].rh_input_count, 0
-  jmp    done
+  jmp    nd_done
 
-  cmd_output_rw:
+  nd_cmd_output_rw:
 
-  call   setup_cmd_vars
+  call   nd_setup_cmd_vars
 
   ; Everything we need is in the cmd_ variables and we are done with the
   ; RH for now.  Set ES so we can use it for our data.
@@ -862,15 +577,15 @@ cmd_output_common:
   mov    es, ax
 
 
-  cmd_output_loop_top:
+  nd_cmd_output_loop_top:
   cmp    cmd_count, 0
-  jz     cmd_output_loop_finished
+  jz     nd_cmd_output_loop_finished
 
   mov ax, shared_data.net_pkt_retries    ; Reset the retry counter
   mov cmd_retry_count, ax 
 
 
-  cmd_output_loop_retry_top:
+  nd_cmd_output_loop_retry_top:
 
   ; Setup the outgoing NetDrive command header and compute how many sectors
   ; we will send in this group.
@@ -900,10 +615,10 @@ cmd_output_common:
 
   xor    dx, dx
   mov    dl, [si].unit_max_write_size
-  cmp    cmd_count, dx                       ; cmd_count is the remaining block count
-  jae    cmd_output_max_blocks
+  cmp    cmd_count, dx                        ; cmd_count is the remaining block count
+  jae    nd_cmd_output_max_blocks
   mov    dx, cmd_count
-  cmd_output_max_blocks:
+  nd_cmd_output_max_blocks:
   ; Update the sectors requested for this iteration and also set it in the packet.
   mov    cmd_sectors_req, dx
   mov    [bx].out_udp_start.pkt_nd_count, dx
@@ -917,12 +632,12 @@ cmd_output_common:
 
   xor    ax, ax                               ; Default: not a write verify.
   cmp    cmd_op, Op_Write
-  je     cmd_output_cmdext_set
+  je     nd_cmd_output_cmdext_set
   inc    ax                                   ; AX=1: CRC-CCITT 16 bit
   cmp    dx, 9
-  jb     cmd_output_cmdext_set
+  jb     nd_cmd_output_cmdext_set
   inc    ax                                   ; AX=2: Fletcher-32
-  cmd_output_cmdext_set:
+  nd_cmd_output_cmdext_set:
   mov    [bx].out_udp_start.pkt_nd_cmdext, ax
 
 
@@ -957,10 +672,10 @@ cmd_output_common:
   ; DX has paragraphs available in the next packet.  Assume we are going to fill it.
   mov    paras_this_pkt, dx
   cmp    paras_to_send, dx
-  ja     cmd_output_pkt_paras_set
+  ja     nd_cmd_output_pkt_paras_set
   mov    dx, paras_to_send
   mov    paras_this_pkt, dx
-  cmd_output_pkt_paras_set:
+  nd_cmd_output_pkt_paras_set:
 
 
   ; SW: Sending packets
@@ -1058,7 +773,7 @@ cmd_output_common:
   add    fragment_offset, (UDP_ND_LEN / 8)
 
 
-  cmd_output_fragment_loop:
+  nd_cmd_output_fragment_loop:
 
   mov    ax, shared_data.net_pkt_send_dly ; If this is zero delay will return back immediately.
   mov    delayParm, ax
@@ -1080,7 +795,7 @@ cmd_output_common:
 
 
   cmp    paras_to_send, 0
-  jz     cmd_output_wait
+  jz     nd_cmd_output_wait
 
 
 
@@ -1095,10 +810,10 @@ cmd_output_common:
   ; DX has paragraphs available in the next packet.  Assume we are going to fill it.
   mov    paras_this_pkt, dx
   cmp    paras_to_send, dx
-  ja     cmd_output_pkt_paras_set2
+  ja     nd_cmd_output_pkt_paras_set2
   mov    dx, paras_to_send
   mov    paras_this_pkt, dx
-  cmd_output_pkt_paras_set2:
+  nd_cmd_output_pkt_paras_set2:
 
 
   ; Copy the user data into the packet.  There is no UDP header this time.
@@ -1131,11 +846,11 @@ cmd_output_common:
   add    cx, 0x22                        ; Add the Ethernet and IP headers to it.
   call   sendPacket
 
-  jmp    cmd_output_fragment_loop
+  jmp    nd_cmd_output_fragment_loop
 
 
 
-  cmd_output_wait:
+  nd_cmd_output_wait:
 
   ; The packet and possibly packet fragments have been sent and we are
   ; waiting for a reply.  If this is a write verify operation compute
@@ -1147,7 +862,7 @@ cmd_output_common:
   ; waits for a response.
 
   cmp    cmd_op, Op_Write
-  jz     cmd_output_skip_crc
+  jz     nd_cmd_output_skip_crc
 
   ; Compute the length of the user buffer
   mov    cx, cmd_sectors_req             ; Given 512 byte blocks, compute number of bytes.
@@ -1160,16 +875,16 @@ cmd_output_common:
   mov    ds, cmd_user_buf_seg            ; Order is important here ... muck up DS last.
 
   cmp    cx, 4096
-  ja     cmd_output_compute_fletcher
+  ja     nd_cmd_output_compute_fletcher
 
   call   calcCRC
   mov    ax, cs                               ; Restore DS
   mov    ds, ax
   mov    WORD PTR cmd_output_crc_lcl, dx      ; CRC16 value in low bytes
   mov    WORD PTR cmd_output_crc_lcl + 2, 0   ; 0 for unused high bytes
-  jmp    cmd_output_skip_crc
+  jmp    nd_cmd_output_skip_crc
 
-  cmd_output_compute_fletcher:
+  nd_cmd_output_compute_fletcher:
   call   fck32
   push   ax
   mov    ax, cs                               ; Restore DS
@@ -1178,22 +893,22 @@ cmd_output_common:
   mov    WORD PTR cmd_output_crc_lcl, ax      ; Low bytes
   mov    WORD PTR cmd_output_crc_lcl + 2, dx  ; High bytes
 
-  cmd_output_skip_crc:
+  nd_cmd_output_skip_crc:
 
   mov    ax, shared_data.net_pkt_timeout
   mov    countdownTimer, ax
 
 
-  cmd_output_spinwait:
+  nd_cmd_output_spinwait:
   ; Now spin and wait for the response
   cmp    cmd_resp_recved, 1
-  jz     cmd_output_check_result
+  jz     nd_cmd_output_check_result
   cmp    countdownTimer, 0
-  jnz    cmd_output_spinwait
+  jnz    nd_cmd_output_spinwait
 
   ; Timeout ..
   cmp    cmd_retry_count, 0
-  jz     cmd_output_timeout
+  jz     nd_cmd_output_timeout
 
   ; Nothing should have moved so just go back to the top of the loop and try again.
 
@@ -1207,10 +922,10 @@ cmd_output_common:
   adc    word ptr [si].unit_blocks_retries+2, 0
 
   dec    cmd_retry_count
-  jmp    cmd_output_loop_retry_top
+  jmp    nd_cmd_output_loop_retry_top
 
 
-  cmd_output_check_result:
+  nd_cmd_output_check_result:
 
   ; For a standard write we just check the return code from the server.  For a
   ; write-verify we also have to compare the CRC that they computed against the
@@ -1218,25 +933,25 @@ cmd_output_common:
   ; a mismatch on the final step it is an error.
 
   cmp    cmd_result, 0
-  jnz    cmd_output_bad_result
+  jnz    nd_cmd_output_bad_result
 
   cmp    cmd_op, Op_Write
-  jz     cmd_output_crc_good
+  jz     nd_cmd_output_crc_good
 
   mov    ax, WORD PTR cmd_output_crc_lcl      ; The CRC we computed.
   cmp    ax, WORD PTR cmd_output_crc_rmt      ; The CRC from the server.
-  jne    cmd_output_crc_bad
+  jne    nd_cmd_output_crc_bad
   mov    ax, WORD PTR cmd_output_crc_lcl + 2  ; The CRC we computed.
   cmp    ax, WORD PTR cmd_output_crc_rmt + 2  ; The CRC from the server.
-  je     cmd_output_crc_good
+  je     nd_cmd_output_crc_good
   
-  cmd_output_crc_bad:
+  nd_cmd_output_crc_bad:
 
   mov    cmd_result, 1
-  jmp    cmd_output_bad_result
+  jmp    nd_cmd_output_bad_result
 
 
-  cmd_output_crc_good:
+  nd_cmd_output_crc_good:
 
   ; The last response was good.  Advance the global sequence number.
 
@@ -1250,26 +965,26 @@ cmd_output_common:
   adc    word ptr [si].unit_blocks_written+2, 0
 
   call   update_local_ssc                ; Update our local Sequence, Start and Count
-  jmp    cmd_output_loop_top             ; And go back to do it all again ...
+  jmp    nd_cmd_output_loop_top          ; And go back to do it all again ...
 
 
-  cmd_output_loop_finished:
+  nd_cmd_output_loop_finished:
 
   ; Restore rh header and segment
   ; The number of sectors read should already be in the RH.
   mov    ax, cs:rh_seg
   mov    es, ax
   mov    bx, cs:rh_off
-  jmp    done
+  jmp    nd_done
 
 
   ; Bad result means we got a response, so update the sequence number
   ; Then continue through the timeout code because both report an error.
-  cmd_output_bad_result:
+  nd_cmd_output_bad_result:
   mov    si, curr_unit
   inc    [si].unit_sequence
 
-  cmd_output_timeout:
+  nd_cmd_output_timeout:
   ; Restore rh header and segment
   mov    ax, cs:rh_seg
   mov    es, ax
@@ -1284,13 +999,13 @@ cmd_output_common:
   mov    ax, es:[bx].rh_input_count      ; Total number of sectors -
   sub    ax, cmd_count                   ; Sectors still left to transfer
   mov    es:[bx].rh_input_count, ax      ; Successful sectors transfered.
-  jmp    done
+  jmp    nd_done
 
 
 
 
 ; Done: set the done bit, restore state and exit
-done:
+nd_done:
   mov    cs:cmd_active, 0
   or     es:[bx].rh_status, 0x0100
 
@@ -1316,7 +1031,7 @@ done:
 ;
 ; Utility functions for Input and Output
 
-setup_cmd_vars proc near
+nd_setup_cmd_vars proc near
 
   ; Copy the user buffer address, start LBA and count from the RH and store
   ; them locally.  We will be modifying our local copies at the main loop
@@ -1334,13 +1049,13 @@ setup_cmd_vars proc near
   ; the starting LBA from as it can be either 16 or 32 bits.
 
   cmp    es:[bx].rh_input_rh.rh_len, 0x16
-  jnz    setup_cmd_vars_1
+  jnz    nd_setup_cmd_vars_1
 
 
   ; This is either an older DOS (2.x or 3.x) or DOS 4+ and the start LBA is
   ; small enough.  Read a word from the original input_start location.
 
-  setup_cmd_vars_use_16bit_start:
+  nd_setup_cmd_vars_use_16bit_start:
 
   mov    ax, es:[bx].rh_input_start      ; 16 bit sector address
   mov    word ptr cmd_start, ax
@@ -1349,14 +1064,14 @@ setup_cmd_vars proc near
   ret
 
 
-  setup_cmd_vars_1:
+  nd_setup_cmd_vars_1:
 
   ; Is this Compaq DOS 3.31 or DR DOS 6?  If so the request header is 24 bytes
   ; with the input_start field being extended to a double word.
   ; https://faydoc.tripod.com/structures/25/2597.htm
 
   cmp    es:[bx].rh_input_rh.rh_len, 0x18
-  jnz    setup_cmd_vars_2
+  jnz    nd_setup_cmd_vars_2
 
   mov    ax, word ptr es:[bx].rh_input_start   ; Low 16 bits
   mov    word ptr cmd_start, ax
@@ -1365,14 +1080,14 @@ setup_cmd_vars proc near
   ret
 
 
-  setup_cmd_vars_2:
+  nd_setup_cmd_vars_2:
 
   ; This is DOS 4.x or above and the request header length should be 0x1E.
   ; If rh_input_start is set to 0xFFFF then use rh_input_hugeStart, 
   ; otherwise go back and use rh_input_start.
 
   cmp    es:[bx].rh_input_start, 0xFFFF
-  jnz    setup_cmd_vars_use_16bit_start
+  jnz    nd_setup_cmd_vars_use_16bit_start
 
   mov    ax, word ptr es:[bx].rh_input_hugeStart   ; Low 16 bits
   mov    word ptr cmd_start, ax
@@ -1381,37 +1096,7 @@ setup_cmd_vars proc near
 
   ret
 
-setup_cmd_vars endp
-
-
-
-
-; Update local sequence, start and count for the next loop iteration
-
-update_local_ssc proc near
-
-  mov    si, curr_unit
-  inc    [si].unit_sequence
-
-  ; Also bump the start LBA, decrement the count, and advance the
-  ; target buffer address.  (Advancing the segment to avoid wrap around
-  ; complications with the offset.)
-
-  mov    ax, cmd_sectors_req
-  add    word ptr cmd_start, ax          ; 32 bits so add with carry.
-  adc    word ptr cmd_start+2, 0         ; Capture the carry bit.
-
-  sub    cmd_count, ax                   ; Update the number of sectors left to do.
-
-  mov    cl, 5                           ; Advance the user buffer pointer.  We do
-  shl    ax, cl                          ; this by segment instead of bytes as
-  add    cmd_user_buf_seg, ax            ; explained above.
-
-  ret
-
-update_local_ssc endp
-
-
+nd_setup_cmd_vars endp
 
 
 ; prepIpFlags
@@ -1453,6 +1138,331 @@ prepIpFlags proc near
   ret
 
 prepIpFlags endp
+
+
+
+
+; ============================================================================
+;
+; Common path for reading a block over the network.
+;
+; Perform a read.  The read will be done two sectors at a time if possible
+; for performance reasons.  Any bad return code from the server halts the
+; entire operation.
+;
+network_read proc near
+
+  mov    cmd_active, 1
+  mov    cmd_op, Op_Read
+
+  ; Everything we need is in the cmd_ variables and we are done with the
+  ; RH for now.  Set ES so we can use it for our data.
+  mov    ax, cs
+  mov    es, ax
+
+  ; Setup outgoing UDP command header
+  ; These fields do not change even when reading multiple sectors.
+
+  mov    bx, outgoing_buf_p
+  mov    [bx].out_udp_start.pkt_nd_vers, ND_PROTOCOL_VERSION
+  mov    si, curr_unit
+  mov    ax, [si].unit_session
+  mov    [bx].out_udp_start.pkt_nd_session, ax
+  mov    [bx].out_udp_start.pkt_nd_op, Op_Read
+
+  ; Clear out other fields in the header that won't be used.  Result doesn't
+  ; need to be cleared because the server is the only thing to set it, but
+  ; I'd rather see a 0 there in the packet traces.
+  mov    [bx].out_udp_start.pkt_nd_result, 0
+  mov    [bx].out_udp_start.pkt_nd_cmdext, 0
+  
+
+  ; This is a new read from our caller in DOS.  This invalidates
+  ; previously received read-ahead data because the user buffer or
+  ; drive they are reading may have changed.  (We could check for
+  ; both and if it is an exact re-read of the same LBAs from the save
+  ; drive keep our read-ahead data, but that is not likely.)
+  ;
+  ; This has to be done with interrupts disabled because we never know
+  ; when a packet might come in and start to be processed.
+
+  pushf
+  cli
+
+  ; Invalidate the read-ahead bitmap
+  mov    di, OFFSET ra_slot_valid
+  xor    ax, ax
+  mov    cx, 9
+  rep    stosw
+
+
+  ; Record the current sequence number.  This will be used to filter
+  ; out delayed or old read-ahead data.  SI still has curr_unit.
+  mov    ax, [si].unit_sequence
+  mov    ra_seq_start, ax
+
+  ; Save the most current LBA start and block count issued by DOS.
+  mov    ax, word ptr cmd_start
+  mov    word ptr ra_lba_start, ax
+  mov    ax, word ptr cmd_start+2 ; High 16 bits
+  mov    word ptr ra_lba_start+2, ax
+
+  mov    ax, cmd_count
+  mov    ra_lba_count, ax
+
+  ; Save the user buffer starting address.
+  mov    ax, cmd_user_buf_off    ; User buffer offset
+  mov    ra_buf_off, ax
+  mov    ax, cmd_user_buf_seg    ; User buffer segment
+  mov    ra_buf_seg, ax
+
+  popf
+
+
+  ; Setup the loop to do multiple sectors.  Try to do two at a time
+  ; until there are one or zero left.
+
+  network_read_loop_top:
+  cmp    cmd_count, 0
+  jz     network_read_finished_good
+
+
+
+  ; Check to see if this block already arrived.  If it did the bit that
+  ; represents the block will be on.
+
+  ; Disable interrupts to prevent new blocks being received from changing things
+  ; while we are looking at them.
+  pushf
+  cli
+
+
+  ; What bit in the readahead bitmap are we looking at?
+
+  ; These are 32 bit quantities but we never have a difference that can overflow
+  ; a 16 bit counter so ignore the upper word of the counters.
+  mov    ax, word ptr cmd_start
+  sub    ax, word ptr ra_lba_start
+
+  ; If AX comes up as zero this is the first sector which we issued a read for.
+  ; That's never going to be filled in on a read-ahead, so exclude it.
+
+  cmp    ax, 0
+  jz     network_read_not_in_cache
+
+  cmp    ax,RA_MAX_BLOCK
+  ja     network_read_not_in_cache
+
+  ; Figure out which byte of ra_slot_valid to get and load it into BL
+  mov    bx, ax
+  shr    bx, 1
+  shr    bx, 1
+  shr    bx, 1
+  add    bx, OFFSET ra_slot_valid
+  mov    bl, byte ptr [bx]
+  xor    bh, bh
+
+  ; Isolate the bit in AX
+  and    ax, 0x7
+  mov    cx, ax
+  mov    ax, 1
+  shl    ax, cl
+
+  test   bx, ax
+  jz     network_read_not_in_cache
+
+
+  ; Bump the start LBA, decrement the count and advance the target
+  ; buffer address.
+
+  add    word ptr cmd_start, 1           ; 32 bits so add with carry.
+  adc    word ptr cmd_start+2, 0         ; Capture the carry bit.
+  add    cmd_user_buf_seg, 0x20          ; Advance 512 bytes
+  dec    cmd_count                       ; Update the number of sectors left to do.
+
+  popf                                   ; Reenable interrupts
+  jmp    network_read_loop_top           ; And go back to do it all again ...
+  
+
+  network_read_not_in_cache:
+
+  popf                                   ; Reenable interrupts
+
+
+  network_read_send_req:
+
+  mov    ax, shared_data.net_pkt_retries ; Reset the retry counter
+  mov    cmd_retry_count, ax 
+
+  network_read_loop_retry_top:
+
+
+  ; Set outgoing Sequence, Start and Count in the outgoing packet.
+  ; Also make a note of how many blocks we are requesting in this
+  ; packet.
+
+  mov    bx, outgoing_buf_p
+  mov    si, curr_unit
+
+  mov    ax, [si].unit_sequence
+  mov    [bx].out_udp_start.pkt_nd_sequence, ax
+
+  mov    ax, word ptr cmd_start
+  mov    word ptr [bx].out_udp_start.pkt_nd_start, ax
+  mov    ax, word ptr cmd_start+2
+  mov    word ptr [bx].out_udp_start.pkt_nd_start+2, ax
+
+  mov    dx, 1                           ; Doing at least one
+  cmp    cmd_count, 1
+  je     network_read_blocks_set
+  inc    dx                              ; Doing two.
+
+  network_read_blocks_set:
+  mov    cmd_sectors_req, dx
+  mov    [bx].out_udp_start.pkt_nd_count, dx
+
+
+  ; Get ready to set up the outgoing packet.
+  mov    dx, UDP_ND_LEN                  ; UDP header and fixed len command header.
+
+  
+  ; Set read-ahead in the outgoing packet payload.  Only set the blocks we
+  ; intend to read and not just blindly use the full readahead count.
+  ; Also bump the packet length to reflect this additional data.
+  ; BX is still set to outgoing_buf_p.
+
+  xor    ax, ax
+  mov    al, [si].unit_max_readahead     ; si is still pointing to curr_unit.
+  mov    word ptr [bx].out_udp_start.pkt_nd_data, ax
+  mov    ax, cmd_count
+  mov    word ptr [bx].out_udp_start.pkt_nd_data+2, ax
+  xor    ax, ax
+  mov    al, [si].unit_ra_delay
+  mov    word ptr [bx].out_udp_start.pkt_nd_data+4, ax
+  add    dx, 6                           ; Add six for the read-ahead optional data
+
+
+  ; Fill in the Eth, IP, and UDP headers and send the packet.
+  ; After the packet has been sent, setup the countdown timer.
+
+  mov    cmd_resp_recved, 0
+
+
+  ; Code to replace sendUDP
+  xor    bx, bx                          ; No need to call prepIpFlags
+  call   setEthIpHeaders                 ; DX has the UDP payload length for the IP header.
+  xor    ax, ax                          ; No partial checksum computed yet.
+  call   setUdpHeader                    ; Uses AX and DX
+  mov    cx, dx                          ; DX has the UDP payload length
+  add    cx, 0x22                        ; Add the Eth and IP headers
+  call   sendPacket
+
+
+  mov    ax, shared_data.net_pkt_timeout
+  mov    countdownTimer, ax
+
+  network_read_spinwait:
+  ; Now spin and wait for the response
+  cmp    cmd_resp_recved, 1
+  jz     network_read_check_result
+
+  cmp    countdownTimer, 0
+  jnz    network_read_spinwait
+
+  ; Timeout ..
+  cmp    cmd_retry_count, 0
+  jz     network_read_timeout
+
+  ; Nothing should have moved so just go back to the top of the loop and try again.
+
+  mov    si, curr_unit
+  add    word ptr [si].unit_blocks_retries, 1
+  adc    word ptr [si].unit_blocks_retries+2, 0
+
+  dec    cmd_retry_count
+  jmp    network_read_loop_retry_top
+
+
+  network_read_check_result:
+
+  cmp    cmd_result, 0
+  jnz    network_read_bad_result
+
+
+  ; The last response was good.  Advance the loop variables and update the stats.
+
+  mov    si, curr_unit
+  mov    ax, cmd_sectors_req
+  add    word ptr [si].unit_blocks_read, ax
+  adc    word ptr [si].unit_blocks_read+2, 0
+
+  call   update_local_ssc                ; Update our local Sequence, Start and Count
+  jmp    network_read_loop_top           ; And go back to do it all again ...
+
+
+  network_read_finished_good:
+  ; Restore rh header and segment
+  ; The number of sectors read should already be in the RH.
+  mov    ax, cs:rh_seg
+  mov    es, ax
+  mov    bx, cs:rh_off
+  ret
+
+
+  ; Bad result means we got a response, so update the sequence number.
+  ; Then continue through the timeout code because both report an error.
+  network_read_bad_result:
+  mov    si, curr_unit
+  inc    [si].unit_sequence
+
+  network_read_timeout:
+  ; Restore rh header and segment
+  mov    ax, cs:rh_seg
+  mov    es, ax
+  mov    bx, cs:rh_off
+
+  ; Give them a general read fault and the number of sectors read.
+  ; Tell them it was a read fault.  Given this is a timeout it could
+  ; be a "drive not ready" too but read fault works for both timeout
+  ; and bad result.
+
+  mov    es:[bx].rh_status, 0x800b
+  mov    ax, es:[bx].rh_input_count      ; Total number of sectors -
+  sub    ax, cmd_count                   ; Sectors still left to transfer
+  mov    es:[bx].rh_input_count, ax      ; Successful sectors transfered.
+  ret
+
+network_read endp
+
+
+
+; Update local sequence, start and count for the next loop iteration
+
+update_local_ssc proc near
+
+  mov    si, curr_unit
+  inc    [si].unit_sequence
+
+  ; Also bump the start LBA, decrement the count, and advance the
+  ; target buffer address.  (Advancing the segment to avoid wrap around
+  ; complications with the offset.)
+
+  mov    ax, cmd_sectors_req
+  add    word ptr cmd_start, ax          ; 32 bits so add with carry.
+  adc    word ptr cmd_start+2, 0         ; Capture the carry bit.
+
+  sub    cmd_count, ax                   ; Update the number of sectors left to do.
+
+  mov    cl, 5                           ; Advance the user buffer pointer.  We do
+  shl    ax, cl                          ; this by segment instead of bytes as
+  add    cmd_user_buf_seg, ax            ; explained above.
+
+  ret
+
+update_local_ssc endp
+
+
+
 
 
 
@@ -1563,7 +1573,7 @@ receivePacket proc far
   ; Is this the first call from the packet driver?
   cmp    ax, 1
   je     receiveSecondCall
-       
+
   ; Are we processing packets yet?
   cmp    cs:shared_data.net_pkt_recv_on, 0
   je     receive_no_thanks
@@ -1621,7 +1631,7 @@ receivePacket proc far
   mov    si, incoming_buf_p              ; Eth dest is right at the start.
   mov    di, OFFSET shared_data.net_my_mac
   mov    cx, 3
-  repz   cmpsw 
+  repz   cmpsw
 
   ; If you get here and zero flag is set all 3 words were compared and are equal.
   je     ourpacket
@@ -1630,7 +1640,7 @@ receivePacket proc far
   mov    si, incoming_buf_p              ; Eth dest is right at the start.
   mov    di, OFFSET eth_broadcast
   mov    cx, 3
-  repz   cmpsw 
+  repz   cmpsw
 
   ; This is not a broadcast packet; send it downstream.
   jne     receive_check_downstream_bounce
@@ -1754,7 +1764,7 @@ receiveIpCheck:
   cmp    ax, 0
   je     receiveSkipUdpChksum
 
-  ; The UDP checksum is set so check it.  
+  ; The UDP checksum is set so check it.
   mov    si, incoming_buf_p
   xor    ax, ax
   call   computeUdpChecksum
@@ -1791,7 +1801,9 @@ receiveIpCheck:
   cmp    ax, UDP_ND_LEN
   jb     receive_exit_bounce
 
-  ; Fixme: Should we check the protocol version here just to be complete?
+  ; Check the protocol version.
+  cmp    [bx].pkt_nd_vers, ND_PROTOCOL_VERSION
+  jne    receive_exit_bounce
 
 
   ; Does the session match?
@@ -1896,9 +1908,6 @@ receiveIpCheck:
   shr    cx, 1                           ; Divide by two for word moves
   rep    movsw
 
-  and    ax, 1
-  jz     receive_exit
-  movsb                                  ; Move the last odd byte.
   jmp    receive_exit
 
 
@@ -1986,7 +1995,7 @@ receive_ReadAhead proc near
   cmp    ax, ra_seq_start
   jb     receive_ReadAhead_exit
 
-  
+
   ; Is the payload length what we expect?
 
   mov    ax, [bx].pkt_udp_len
@@ -2228,33 +2237,32 @@ endif
 ;
 ; BX and CX are destroyed.
 
-
 computeIpChecksum proc near
 
-       ; Skip to the start of the IP header.
-       add   si, ETH_HDR_LEN
+  ; Skip to the start of the IP header.
+  add    si, ETH_HDR_LEN
 
-       ; Extract the length nibble from the IP header.
-       mov   cl, byte ptr [si]
-       and   cx, 0x0f
+  ; Extract the length nibble from the IP header.
+  mov    cl, byte ptr [si]
+  and    cx, 0x0f
 
-       ; Clear the carry bit and result register.
-       clc
-       xor   bx, bx
+  ; Clear the carry bit and result register.
+  clc
+  xor    bx, bx
 
-       computeIpChecksumLoop:
-       lodsw
-       adc   bx, ax
-       lodsw
-       adc   bx, ax
-       loop  computeIpChecksumLoop
+  computeIpChecksumLoop:
+    lodsw
+    adc    bx, ax
+    lodsw
+    adc    bx, ax
+    loop   computeIpChecksumLoop
 
-       adc   bx, 0     ; Capture any extra carry
+  adc    bx, 0     ; Capture any extra carry
 
-       not   bx
-       mov   ax, bx
+  not    bx
+  mov    ax, bx
 
-       ret
+  ret
 
 computeIpChecksum endp
 
@@ -2280,101 +2288,94 @@ computeIpChecksum endp
 
 computeUdpChecksum proc near
 
-       push  ax
+  push   ax
 
-       ; Clear the carry bit.
-       clc
+  clc                                    ; Clear the carry bit.
+  push   si                              ; Save SI so we can use it again later
 
-       ; Save SI so we can use it again later
-       push  si
+  ; Start with the IP source and destination (4 16 bit words).
+  add   si, pkt_ip_src
 
-       ; Start with the IP source and destination (4 16 bit words).
-       add   si, pkt_ip_src
+  lodsw
+  mov    bx, ax                          ; Use mov instead of add to save on zeroing out bx
+  lodsw
+  adc    bx, ax
+  lodsw
+  adc    bx, ax
+  lodsw
+  adc    bx, ax
+  adc    bx, 0                           ; Capture any extra carry
 
-       lodsw
-       mov   bx, ax    ; Use mov instead of add to save on zeroing out bx
-       lodsw
-       adc   bx, ax
-       lodsw
-       adc   bx, ax
-       lodsw
-       adc   bx, ax
-       adc   bx, 0     ; Capture any extra carry
+  ; Next the protocol and the byte of 0's.
+  xor    al, al
+  mov    ah, IP_UDP_PROTOCOL
+  add    bx, ax
+  adc    bx, 0                           ; Capture any extra carry
 
-       ; Next the protocol and the byte of 0's.  We already know it is
-       ; UDP otherwise we wouldn't be here.
-       xor   al, al
-       mov   ah, IP_UDP_PROTOCOL
-       add   bx, ax
-       adc   bx, 0     ; Capture any extra carry
+  ; Compute where the UDP header starts so that we can get the length field from it.
+  pop    si
+  add    si, ETH_HDR_LEN
 
-       ; Compute where the UDP header starts so that we can get the length
-       ; field from it.
-       pop   si
-       add   si, ETH_HDR_LEN
+  ; Get the length of the IP header in bytes.
+  xor    ax, ax
+  mov    al, byte ptr [si]
+  and    al, 0x0f
+  shl    ax, 1
+  shl    ax, 1
 
-       ; Get the length of the IP header in bytes.
-       xor   ax, ax
-       mov   al, byte ptr [si]
-       and   al, 0x0f
-       shl   ax, 1
-       shl   ax, 1
+  ; Add the length of the IP header to get to the start of the UDP header.
+  add    si, ax
 
-       ; Add the length of the IP header to get to the start of the UDP header.
-       add   si, ax
+  ; Load the length field from the UDP header.
+  mov    ax, [si+pkt_udp_len]
+  add    bx, ax
+  adc    bx, 0                           ; Capture any extra carry
 
-       ; Load the length field from the UDP header.
-       mov   ax, [si+pkt_udp_len]
-       add   bx, ax
-       adc   bx, 0     ; Capture any extra carry
-
-       ; At this point you are done with the pseudo-header.
+  ; At this point you are done with the pseudo-header.
 
 
-       ; AX has a byte swapped UDP length.  Move it CX and swap the bytes to get
-       ; the actual length.  Then subtract 8 so that we get the payload length
-       ; and save it in CX.
-       mov   cx, ax
-       xchg  cl, ch
+  ; AX has a byte swapped UDP length.  Move it CX and swap the bytes to get
+  ; the actual length.  Then subtract 8 so that we get the payload length
+  ; and save it in CX.
+  mov    cx, ax
+  xchg   cl, ch
 
 
-       ; Checksum the 8 bytes of the UDP header, then subtract its length from CX.
+  ; Checksum the 8 bytes of the UDP header, then subtract its length from CX.
 
-       clc
+  lodsw
+  add    bx, ax                          ; Carry bit already captured above.
+  lodsw
+  adc    bx, ax
+  lodsw
+  adc    bx, ax
+  lodsw
+  adc    bx, ax
+  adc    bx, 0
 
-       lodsw
-       adc   bx, ax
-       lodsw
-       adc   bx, ax
-       lodsw
-       adc   bx, ax
-       lodsw
-       adc   bx, ax
-       adc   bx, 0
-
-       sub   cx, 8
-       clc
+  sub    cx, 8
+  clc
 
 
-       ; If we were provided a partial checksum on entry skip scanning the UDP payload.
-       ; Otherwise, continue checksumming through the UDP payload.
-       pop   ax
-       cmp   ax, 0
-       jnz   computeUdpChecksum_1
+  ; If we were provided a partial checksum on entry skip scanning the UDP payload.
+  ; Otherwise, continue checksumming through the UDP payload.
+  pop    ax
+  cmp    ax, 0
+  jnz    computeUdpChecksum_1
 
-       ; On entry BX and CX are already set up for us.  On return AX will have
-       ; the cumulative checksum so clear BX or we'll wind up applying it twice.
-       call  computeUdpDataChecksum
-       xor   bx, bx 
+  ; On entry BX and CX are already set up for us.  On return AX will have
+  ; the cumulative checksum so clear BX or we'll wind up applying it twice.
+  call   computeUdpDataChecksum
+  xor    bx, bx
 
-       computeUdpChecksum_1:
-       adc   bx, ax
-       adc   bx, 0
-       
-       not   bx
-       mov   ax, bx
+  computeUdpChecksum_1:
+  adc    bx, ax
+  adc    bx, 0
 
-       ret
+  not    bx
+  mov    ax, bx
+
+  ret
 
 computeUdpChecksum endp
 
@@ -2394,82 +2395,77 @@ computeUdpChecksum endp
 
 computeUdpDataChecksum proc near
 
-       ; Save cx for later use.
-       push  cx
+  ; Save cx for later use.
+  push   cx
 
-       ; We loop a word at at time.  Loop unroll 8x for better performance.
-       shr   cx, 1  ; # of words
-       shr   cx, 1
-       shr   cx, 1
-       shr   cx, 1  ; Divided by 8.
+  ; We loop a word at at time.  Loop unroll 8x for better performance.
+  shr    cx, 1                           ; From bytes to words
+  shr    cx, 1
+  shr    cx, 1
+  shr    cx, 1                           ; Divided by 8 for loop unrolling
 
-       ; Skip the loop unrolled part if there is not enough data.
-       jcxz  computeUdpDataChecksum_2
+  ; Skip the loop unrolled part if there is not enough data.
+  jcxz   computeUdpDataChecksum_2
 
-       clc        ; Clear the carry bit in case it was set during this ptr math
+  ; Clear the carry bit in case it was set during this ptr math
+  clc
 
-       computeUdpDataChecksum_1:
-       lodsw
-       adc   bx, ax
-       lodsw
-       adc   bx, ax
-       lodsw
-       adc   bx, ax
-       lodsw
-       adc   bx, ax
-       lodsw
-       adc   bx, ax
-       lodsw
-       adc   bx, ax
-       lodsw
-       adc   bx, ax
-       lodsw
-       adc   bx, ax
-       loop  computeUdpDataChecksum_1
+  computeUdpDataChecksum_1:
+    lodsw
+    adc    bx, ax
+    lodsw
+    adc    bx, ax
+    lodsw
+    adc    bx, ax
+    lodsw
+    adc    bx, ax
+    lodsw
+    adc    bx, ax
+    lodsw
+    adc    bx, ax
+    lodsw
+    adc    bx, ax
+    lodsw
+    adc    bx, ax
+    loop   computeUdpDataChecksum_1
 
-       adc   bx, 0     ; Capture any extra carry
+  adc    bx, 0     ; Capture any extra carry
 
-       computeUdpDataChecksum_2:
-       ; Any words left to do?
-       pop   cx
-       push  cx
+  computeUdpDataChecksum_2:
+  ; Any words left to do?
+  pop    cx
+  push   cx
 
-       shr   cx, 1
-       and   cx, 7
-       jz    computeUdpDataChecksum_4
+  shr    cx, 1
+  and    cx, 7
+  jz     computeUdpDataChecksum_4
 
-       ; Checksum up to 7 words
-       clc
-       computeUdpDataChecksum_3:
-       lodsw
-       adc   bx, ax
-       loop  computeUdpDataChecksum_3
+  ; Checksum up to 7 words
+  clc
+  computeUdpDataChecksum_3:
+    lodsw
+    adc    bx, ax
+    loop   computeUdpDataChecksum_3
 
-       adc   bx, 0     ; Capture any extra carry
+  adc    bx, 0     ; Capture any extra carry
 
-       computeUdpDataChecksum_4:
-       ; Check if we have an odd byte ...
-       pop   cx
-       and   cx, 1
-       jz    computeUdpDataChecksum_not_odd
+  computeUdpDataChecksum_4:
+  ; Check if we have an odd byte ...
+  pop    cx
+  and    cx, 1
+  jz     computeUdpDataChecksum_not_odd
 
-       clc
-       
-       lodsw
-       xor   ah, ah
-       add   bx, ax
+  clc
+  lodsw
+  xor    ah, ah
+  add    bx, ax
+  adc    bx, 0     ; Capture any extra carry
 
-       adc   bx, 0     ; Capture any extra carry
-
-       computeUdpDataChecksum_not_odd:
-
-       mov   ax, bx
-       ret
+  computeUdpDataChecksum_not_odd:
+  mov    ax, bx
+  ret
 
 computeUdpDataChecksum endp
-
-
-
 
 
 
@@ -2490,73 +2486,67 @@ computeUdpDataChecksum endp
 
 setEthIpHeaders proc near
 
-       ; we are going to use movsw and stosw and walk through the packet in
-       ; order.  Source data is in DS:SI and the target is in ES:DI.
+  ; we are going to use movsw and stosw and walk through the packet in
+  ; order.  Source data is in DS:SI and the target is in ES:DI.
 
+  mov    di, outgoing_buf_p              ; Set the target (ES:DI)
+  mov    si, curr_unit                   ; Copy next hop MAC to Ethernet dest
+  add    si, unit_next_hop_mac
+  movsw
+  movsw
+  movsw
 
-       mov   di, outgoing_buf_p              ; Set the target (ES:DI)
-       mov   si, curr_unit                   ; Copy next hop MAC to Ethernet dest
-       add   si, unit_next_hop_mac
-       movsw
-       movsw
-       movsw
+  mov    si, OFFSET shared_data.net_my_mac     ; Copy our MAC to Ethernet source
+  movsw
+  movsw
+  movsw
 
-       mov   si, OFFSET shared_data.net_my_mac ; Copy our MAC to Ethernet source
-       movsw
-       movsw
-       movsw
+  mov    ax, ETH_TYPE_IP                 ; EthType
+  stosw
 
-       mov   ax, ETH_TYPE_IP                 ; EthType
-       stosw
+  ; Ip Header
+  mov    ax, 0x0045                      ; IP Vers/Hlen and Service type (byte swapped)
+  stosw
 
+  mov    ax, dx                          ; DX has the payload length
+  add    ax, IP_HDR_LEN                  ; Add IP Header to the payload length
+  xchg   al, ah                          ; Byteswap because network byte order
+  stosw
 
-       ; Ip Header
+  ; Ident field handling.  Byte-swap and write it, then increment only if
+  ; the more fragments field is set to 0.
+  mov    ax, ip_ident
+  xchg   al, ah
+  stosw
+  test   bx, IP_HDR_MOREFRAGS
+  jnz    skip_ident_increment
+  inc    ip_ident                        ; Increment ident because this is a new packet.
 
-       mov   ax, 0x0045                      ; IP Vers/Hlen and Service type (byte swapped)
-       stosw
+  skip_ident_increment:
 
-       mov   ax, dx                          ; DX has the payload length
-       add   ax, IP_HDR_LEN                  ; Add IP Header to the payload length
-       xchg  al, ah                          ; Byteswap because network byte order
-       stosw
+  xchg   bh, bl                          ; Byteswap and write the flags and fragment offset word
+  mov    ax, bx
+  stosw
+  mov    ax, 0x11FF                      ; Protocol and TTL (255) (byte swapped)
+  stosw
+  xor    ax, ax                          ; Checksum (zero for now, to be filled in soon)
+  stosw
+  mov    si, OFFSET shared_data.net_my_ip ; Our IP address to SRC IP address
+  movsw
+  movsw
 
-       ; Ident field handling.  Byte-swap and write it, then increment only if
-       ; the more fragments field is set to 0.
-       mov   ax, ip_ident
-       xchg  al, ah
-       stosw
-       test  bx, IP_HDR_MOREFRAGS
-       jnz   skip_ident_increment
-       inc   ip_ident                        ; Increment ident because this is a new packet.
-       skip_ident_increment:
+  mov    si, curr_unit                   ; Copy server IP address to target IP address.
+  add    si, OFFSET unit_server_ip
+  movsw
+  movsw
 
-       xchg  bh, bl                          ; Byteswap and write the flags and fragment offset word
-       mov   ax, bx
-       stosw
-       
-       mov   ax, 0x11FF                      ; Protocol and TTL (255) (byte swapped)
-       stosw
+  ; Compute the IP header checksum.
+  mov    si, outgoing_buf_p
+  call   computeIpChecksum
+  mov    si, outgoing_buf_p
+  mov    [si].pkt_ip_chksum, ax
 
-       xor   ax, ax                          ; Checksum (zero for now, to be filled in soon)
-       stosw
-
-       mov   si, OFFSET shared_data.net_my_ip ; Our IP address to SRC IP address
-       movsw
-       movsw
-
-       mov   si, curr_unit                   ; Copy server IP address to target IP address.
-       add   si, OFFSET unit_server_ip
-       movsw
-       movsw
-
-       ; Compute the IP header checksum.
-
-       mov   si, outgoing_buf_p
-       call  computeIpChecksum
-       mov   si, outgoing_buf_p
-       mov   [si].pkt_ip_chksum, ax
-
-       ret
+  ret
 
 setEthIpHeaders endp
 
@@ -2580,61 +2570,60 @@ setEthIpHeaders endp
 
 setUdpHeader proc near
 
-       push  ax                              ; Save AX for later
+  push   ax                              ; Save AX for later
 
-       mov   bx, outgoing_buf_p
-       lea   di, [bx].out_udp_start          ; Set the target (ES:DI)
+  mov    bx, outgoing_buf_p
+  lea    di, [bx].out_udp_start          ; Set the target (ES:DI)
 
-       ; UDP Header - source port, target port, length and checksum fields.
+  ; UDP Header - source port, target port, length and checksum fields.
 
-       mov   ax, shared_data.net_my_port     ; Byte swapped source port
-       xchg  al, ah
-       stosw
+  mov    ax, shared_data.net_my_port     ; Byte swapped source port
+  xchg   al, ah
+  stosw
 
-       mov   si, curr_unit
-       add   si, OFFSET unit_server_port     ; Set the source (DS:SI)
+  mov    si, curr_unit
+  add    si, OFFSET unit_server_port     ; Set the source (DS:SI)
 
-       ; si is pointing at unit_server_port (which is byte swaped)
-       lodsw
-       xchg  al, ah
-       stosw
+  ; si is pointing at unit_server_port (which is byte swaped)
+  lodsw
+  xchg   al, ah
+  stosw
 
-       ; Compute the total UDP length (header + payload) and store a byte
-       ; swapped version in the UDP header.  Save the unswapped version
-       ; for later in DX.
+  ; Compute the total UDP length (header + payload) and store a byte
+  ; swapped version in the UDP header.  Save the unswapped version
+  ; for later in DX.
+  mov    ax, dx
+  xchg   al, ah                          ; Byte swap the length to store in the header.
+  stosw
 
-       mov   ax, dx
-       xchg  al, ah                          ; Byte swap the length to store in the header.
-       stosw
+  ; Set the UDP checksum to zero for now.
+  xor    ax, ax
+  stosw
 
-       ; Set the UDP checksum to zero for now.
-       xor   ax, ax
-       stosw
+  ; Compute the UDP checksum.
+  ;
+  ; If AX had a partial checksum, computeUdpChecksum will use it.  If it was 0 then it
+  ; is harmless.  No need to set the length, computeUdpChecksum will get it from the
+  ; UDP header in the packet.
+  mov    si, outgoing_buf_p
+  pop    ax
+  call   computeUdpChecksum
 
-       ; Compute the UDP checksum.
+  ; If we came up with a zero for the checksum then change it to 0xFFFF so that
+  ; the other side knows we did the work, and that we didn't just ignore setting
+  ; the checksum value.  (computeUdpChecksum does not do this step because it is
+  ; used both on the send path to compute a checksum and on the receive path to
+  ; validate a checksum.)
 
-       ; If AX had a partial checksum, computeUdpChecksum will use it.  If it was 0 then it
-       ; is harmless.  No need to set the length, computeUdpChecksum will get it from the
-       ; UDP header in the packet.
-       mov   si, outgoing_buf_p
-       pop   ax
-       call  computeUdpChecksum
+  cmp    ax, 0
+  jnz    setUdpHeader1
+  mov    ax, 0xFFFF
 
-       ; If we came up with a zero for the checksum then change it to 0xFFFF so that
-       ; the other side knows we did the work, and that we didn't just ignore setting
-       ; the checksum value.  (computeUdpChecksum does not do this step because it is
-       ; used both on the send path to compute a checksum and on the receive path to
-       ; validate a checksum.)
+  setUdpHeader1:
+  mov    si, outgoing_buf_p
+  mov    [si].out_udp_start.pkt_udp_chksum, ax
 
-       cmp   ax, 0
-       jnz   setUdpHeader1
-       mov   ax, 0xFFFF
-
-       setUdpHeader1:
-       mov   si, outgoing_buf_p
-       mov   [si].out_udp_start.pkt_udp_chksum, ax
-
-       ret
+  ret
 
 setUdpHeader endp
 
@@ -2642,96 +2631,92 @@ setUdpHeader endp
 
 ; sendPacket
 ;
-; Calls the packet driver to send the formed packet on the wire.
+; Calls the packet driver to send the formed packet on the wire.  If
+; there is an error it will backoff and retry.  (This happens when
+; sending packets too fast for a card to handle.)
 ;
 ; Input:
 ;   CX = total packet length, including Eth, IP and UDP headers.
 
-sendPacket_di  dw ?                          ; Local variable for sendPacket: delayIncrement
-sendPktCounter dw 0                          ; How many good sends have we had in a row?
+sendPacket_di  dw ?                      ; Local variable for sendPacket: delayIncrement
+sendPktCounter dw 0                      ; How many good sends have we had in a row?
 
 sendPacket proc near
 
-       ; On a send error we will increment the sendPckDelay by this amount.
-       mov   sendPacket_di, 1
+  ; On a send error we will increment the sendPktDelay by this amount.
+  ; This happens once per call to sendPacket.
+  mov    sendPacket_di, 1                ; 1/10th of a ms
 
-       ; Sending a packet:
-       ;   AH = 4, CX = len (min 60), DS:SI = packet addr (DS already set)
+  ; Sending a packet:
+  ;   AH = 4, CX = len (min 60), DS:SI = packet addr (DS already set)
 
-       mov   sendAttempts, 5 
+  mov    sendAttempts, 5 
 
-       sendPacket_top:
-       mov   ah, 4
+  sendPacket_top:
+  mov    ah, 4
 
-       ; Runt packet?
-       cmp   cx, ETH_FRAME_MIN               ; Min packet size is 60 bytes
-       jae   sendPacketNotRunt               ; If greater than or equal proceed.
-       mov   cx, ETH_FRAME_MIN
+  ; Runt packet?
+  cmp    cx, ETH_FRAME_MIN               ; Min packet size is 60 bytes
+  jae    sendPacketNotRunt               ; If greater than or equal proceed.
+  mov    cx, ETH_FRAME_MIN
 
-       sendPacketNotRunt:
-       mov   si, outgoing_buf_p
+  sendPacketNotRunt:
+  mov    si, outgoing_buf_p
+  call   doPacketInterrupt
+  jnc    sendPacket_end
 
-       ; Push dx and pop it because the driver will communicate an error code in dh,
-       ; and we need dx preserved for the UDP packet length.
+  ; Carry flag was set so the packet driver is not happy.
+  ;
+  ; First, assume it is not happy because we are sending packets to it too quickly.
+  ; Each time this happens increment net_pkt_send_dly, until it hits a max.  Do this only
+  ; once per call to sendPacket when it fails.
+  ;
+  ; Then just do a fixed 5ms delay before trying again.
 
-       push  dx
-       call  doPacketInterrupt
-       pop   dx
+  cmp    shared_data.net_user_send_dly, 0xffff ; User forced a number; do not alter it.
+  jne    sendPacket_1
 
-       jnc   sendPacket_end
+  cmp    shared_data.net_pkt_send_dly, 160     ; Max send penalty should never go above 16ms.
+  jae    sendPacket_1
+  mov    ax, sendPacket_di                     ; Bump the penalty up and remember it for next time.
+  add    shared_data.net_pkt_send_dly, ax
+  mov    sendPacket_di, 0                      ; Set this to zero so we don't bump it again on this particular packet.
 
-       ; Carry flag was set so the packet driver is not happy.
-       ;
-       ; First, assume it is not happy because we are sending packets to it too quickly.
-       ; Each time this happens increment net_pkt_send_dly, until it hits a max.  Do this only
-       ; once per failure.
-       ;
-       ; Then just do a fixed 10ms delay before trying again.
+  sendPacket_1:
+  mov    delayParm, 50
+  call   delay
 
-       cmp   shared_data.net_user_send_dly, 0xffff  ; User forced a number; do not alter it.
-       jne   sendPacket_1
+  add    word ptr shared_data.net_c_send_errs, 1
+  adc    word ptr shared_data.net_c_send_errs+2, 0
+  dec    sendAttempts
+  cmp    sendAttempts, 0
+  jnz    sendPacket_top
 
-       cmp   shared_data.net_pkt_send_dly, 160 ; Max send penalty should never go above 10ms.
-       jae   sendPacket_1
-       mov   ax, sendPacket_di
-       add   shared_data.net_pkt_send_dly, ax
-       mov   sendPacket_di, 0                  ; Set this to zero so we don't bump it again on this particular packet.
+  ; If we run out of attempts just fall through and return.
+  ; Eventually a timeout will cause a retry.
 
-       sendPacket_1:
-       mov   delayParm, 160
-       call  delay
+  sendPacket_end:
 
-       add   word ptr shared_data.net_c_send_errs, 1
-       adc   word ptr shared_data.net_c_send_errs+2, 0
-       dec   sendAttempts
-       cmp   sendAttempts, 0
-       jnz   sendPacket_top
+  ; If this was a clean send (no retries) and the net_pkt_send_dly is not
+  ; fixed then try an experiment where we reduce the delay.  At worst
+  ; case it will fail and we put it back up again.  This keeps it from
+  ; degrading to the worst case without ever recovering.
 
-       ; If we run out of attempts just fall through and return.
-       ; Eventually a timeout will cause a retry.
+  cmp    shared_data.net_pkt_send_dly, 0       ; Running fine, can't reduce the delay.
+  je     sendPacket_end1
+  cmp    sendPacket_di, 0                      ; This specific send failed, so skip the experiment.
+  je     sendPacket_end1
+  cmp    shared_data.net_user_send_dly, 0xffff ; User forced a number; do not alter it.
+  jne    sendPacket_end1
 
-       sendPacket_end:
+  inc    sendPktCounter
+  cmp    sendPktCounter, 200                   ; Less than 200 successful sends, do nothing.
+  jb     sendPacket_end1
+  mov    sendPktCounter, 0
+  dec    shared_data.net_pkt_send_dly          ; Ok, see if things have improved.
 
-       ; If this was a clean send (no retries) and the net_pkt_send_dly is not
-       ; fixed then try an experiment where we reduce the delay.  At worst
-       ; case it will fail and we put it back up again.  This keeps it from
-       ; degrading to the worst case without ever recovering.
-
-       cmp   shared_data.net_pkt_send_dly, 0   ; Running fine, can't reduce the delay.
-       je    sendPacket_end1
-       cmp   sendPacket_di, 0                  ; This specific send failed, so skip the experiment.
-       je    sendPacket_end1
-       cmp   shared_data.net_user_send_dly, 0xffff  ; User forced a number; do not alter it.
-       jne   sendPacket_end1
-
-       inc   sendPktCounter
-       cmp   sendPktCounter, 200               ; Less than 200 successful sends, do nothing.
-       jb    sendPacket_end1
-       mov   sendPktCounter, 0
-       dec   shared_data.net_pkt_send_dly      ; Ok, see if things have improved.
-
-       sendPacket_end1:
-       ret
+  sendPacket_end1:
+  ret
 
 sendPacket endp
 
@@ -2752,6 +2737,8 @@ sendPacket endp
 ; which at 4.77Mhz is around 25 microseconds  Our minimum delay is 62 microseconds
 ; (1/10th ms) so we can get through this code ; with one or two spins through the
 ; loop even on a slow system.  On faster systems it will be much quicker.
+;
+; If you change this and alter more registers, be sure to save and restore them.
 
 TIMER_CONTROL_PORT     equ 0x43
 TIMER_CH0_DATA_PORT    equ 0x40
@@ -2761,11 +2748,14 @@ delay proc near
   cmp   delayParm, 0
   je    delay_early_exit
 
-  delay_1:
-
   push  ax
   push  di
   push  si
+
+  ; The outer loop records the start time.  The inner loop waits for 1/10th ms
+  ; to pass.  When that happens, it decrements the count and jumps back up here
+  ; to start the process again until the count goes to 0.
+  delay_loop_outer:
 
   ; Latch and read the counter
   pushf
@@ -2803,7 +2793,7 @@ delay proc near
     jb    delay_loop
 
     dec   delayParm
-    jnz   delay_loop
+    jnz   delay_loop_outer
 
   pop   si
   pop   di
@@ -2886,12 +2876,12 @@ timerInt proc far
 
   ; Carry flag was set so the packet driver is not happy.
 
-  ; Retry the send.  This should rarely happen in while we are under
-  ; the timer interrupt.  The delay here won't screw up the timer ticks
-  ; because ints are usually still enabled while we are spinning.
+  ; Retry the send.  This should rarely happen so just delay for a fixed 5ms.
+  ; We are under the timer interrupt but this is quick enough not to cause
+  ; an interrupt to be lost.
 
   timerInt_delay:
-  mov    delayParm, 160
+  mov    delayParm, 50
   call   delay
 
   add    word ptr shared_data.net_c_send_errs, 1
@@ -3276,6 +3266,379 @@ f_reset_interface endp
 
 
 
+; ============================================================================
+;
+; Start of NetCD specific functions.
+;
+; nc_int_stub is always resident, even if the rest of the CD-ROM code was not
+; loaded.  This allows us to be compatible with all versions of DOS.
+
+nc_int_stub:
+  ; If we have CD-ROM support then proceed to nc_int which does the real work.
+  ; Otherwise, answer "Error and Done" to every request and return immediately.
+  ; The exception is the init command, which only runs once and needs to run
+  ; because it gets the CD-ROM count.
+  cmp    cs:net_data.net_cdrom_units, 0
+  ja     nc_int
+  cmp    es:[bx].rh_cmd, 0
+  je     nc_int
+  mov    es:[bx].rh_status, 0x810c  ; Done, general error
+  ret
+
+
+even
+units_storage_no_cdrom:
+nc_int:
+
+  ; Save some registers that we are going to use.
+
+  pushf
+  push   ax
+  push   bx
+  push   cx
+  push   dx
+  push   bp
+  push   si
+  push   di
+  push   ds
+  push   es
+
+  ; Clear the direction flag; we never want to go backwards.  The pushf
+  ; above preserves the original state for when we return, as per the
+  ; DOS device driver programming guidelines.
+  cld
+
+  ; Restore pointer to request header in ES:BX for commands
+  mov    ax, cs:rh_seg
+  mov    es, ax
+  mov    bx, cs:rh_off
+
+  ; Make our data addressable in DS
+  mov    ax, cs
+  mov    ds, ax
+
+  ; Set a default good return code
+  mov    es:[bx].rh_status, 0000h
+
+  ; Get addressability to the unit data
+  xor    dx, dx
+  mov    dl, es:[bx].rh_unit
+  add    dl, shared_data.net_block_units
+  mov    ax, size unit_data
+  mul    dx
+  add    ax, shared_data.net_units_start
+  mov    curr_unit, ax
+
+
+  ; Jump to the appropriate command.
+  xor    ah, ah
+  mov    al, es:[bx].rh_cmd
+
+  cmp    al, 128
+  je     nc_read_long
+
+  cmp    al, 14
+  ja     nc_cmd_bad_or_unknown
+
+  add    al, al
+  mov    di, OFFSET nc_cmdtab
+  add    di, ax
+  jmp    word ptr[di]
+
+even
+nc_cmdtab label byte
+          dw     nc_cmd_init             ;  0: Initialization
+          dw     nc_cmd_bad_or_unknown   ;  1: Media check
+          dw     nc_cmd_bad_or_unknown   ;  2: Build BPB
+          dw     nc_cmd_ioctl_input      ;  3: IOCTL input
+          dw     nc_cmd_bad_or_unknown   ;  4: Input (read)
+          dw     nc_cmd_bad_or_unknown   ;  5: Char only: Non-destrutive input
+          dw     nc_cmd_bad_or_unknown   ;  6: Char only: Input status
+          dw     nc_not_implemented      ;  7: Char only: Input flush
+          dw     nc_cmd_bad_or_unknown   ;  8: Output (write)
+          dw     nc_cmd_bad_or_unknown   ;  9: Output with verify
+          dw     nc_cmd_bad_or_unknown   ; 10; Char only: Output status
+          dw     nc_cmd_bad_or_unknown   ; 11: Char only: Output flush
+          dw     nc_not_implemented      ; 12: IOCTL output
+          dw     nc_not_implemented      ; 13: Device Open
+          dw     nc_not_implemented      ; 14: Device Close
+
+
+NC_EXIT_IF_NOT_READY macro
+  mov    si, curr_unit
+  mov    ax, [si].unit_session
+  cmp    ax, 0
+  je     nc_cmd_not_ready
+endm
+
+
+
+nc_cmd_init:
+  ; Almost all of the work, including setting the proper fields in the
+  ; request header is done in the initial call.  We want as much done
+  ; there to avoid having any code here, which is just dead bytes after
+  ; initialization is complete.
+  call   nc_initial
+  jmp    nc_done
+
+
+
+nc_cmd_ioctl_input:
+
+  ; Check that the unit is valid.
+  mov    dl, es:[bx].rh_unit
+  cmp    dl, shared_data.net_cdrom_units
+  jae    nc_cmd_unknown_unit
+
+  ; The command is in the first byte of the buffer they passed us.  Get
+  ; addressability to that buffer in ES:DI.
+  les    di, es:[bx].rh_ioctl_buf_off
+
+  ; Read the command
+  mov    al, es:[di]
+
+  ; Increment DI in preparation for sending data back.  (Move it past the command.)
+  inc    di
+
+  ; This isn't part of the spec but we need something like it.
+  ; Hope that nobody else is using it.
+  cmp    al, 129
+  je     nc_cmd_ioctl_input_netcd_init
+
+  cmp    al, 15
+  ja     nc_cmd_bad_or_unknown
+
+  add    al, al
+  mov    si, OFFSET nc_ioctltab
+  add    si, ax
+  jmp    word ptr[si]
+
+nc_ioctltab label byte
+         dw     nc_ioctl_cmd_get_device_header
+         dw     nc_cmd_bad_or_unknown                ; ioctl_cmd_get_head_location
+         dw     nc_cmd_bad_or_unknown                ; Reserved
+         dw     nc_cmd_bad_or_unknown                ; Error stats (not defined!)
+         dw     nc_cmd_bad_or_unknown                ; ioctl_cmd_audio_channel_info
+         dw     nc_ioctl_cmd_read_bytes
+         dw     nc_ioctl_cmd_device_status
+         dw     nc_ioctl_cmd_get_sector_size
+         dw     nc_ioctl_cmd_get_volume_size
+         dw     nc_ioctl_cmd_get_media_changed
+         dw     nc_ioctl_cmd_audio_disk_info
+         dw     nc_ioctl_cmd_audio_track_info
+         dw     nc_cmd_bad_or_unknown                ; ioctl_cmd_audio_qchannel_info
+         dw     nc_cmd_bad_or_unknown                ; ioctl_cmd_audio_subchannel_info
+         dw     nc_cmd_bad_or_unknown                ; UPC Code (not implemented)
+         dw     nc_ioctl_cmd_audio_status_info
+
+  nc_ioctl_cmd_get_device_header:           ; 0
+    mov    ax, OFFSET begin
+    stosw
+    mov    ax, cs
+    stosw
+    jmp    nc_done
+
+  nc_ioctl_cmd_read_bytes:                  ;  5 - does not seem to be used.
+    xor    ax, ax
+    stosb
+    jmp    nc_done
+
+  nc_ioctl_cmd_device_status:               ;  6 - See spec for bitmap.  0x00000000 works for us.
+    xor    ax, ax
+    stosw
+    stosw
+    jmp    nc_done
+
+  nc_ioctl_cmd_get_sector_size:             ; 7
+    xor    ax, ax
+    stosb                                ; Cooked mode
+    mov    ax, 2048
+    stosw
+    jmp    nc_done
+
+  nc_ioctl_cmd_get_volume_size:             ; 8
+
+    NC_EXIT_IF_NOT_READY
+
+    mov    si, curr_unit
+    mov    ax, WORD PTR [si].unit_vol_size
+    stosw
+    mov    ax, WORD PTR [si].unit_vol_size+2
+    stosw
+
+    jmp    nc_done
+
+  nc_ioctl_cmd_get_media_changed:           ; 9
+
+    ; If we are not connected the answer is 'Dont know' (0) - let them probe.
+
+    mov    si, curr_unit
+    mov    ax, [si].unit_session
+    cmp    ax, 0
+    jne    nc_ioctl_get_media_changed_connected
+    mov    al, 0
+    stosb
+    jmp    nc_done
+
+
+    ; If we are connected then it depends.  The command line utility will set
+    ; this to 'Media Changed' (-1) on a connect or disconnect because we did
+    ; change.  But once we answer the first time we can answer 'No change' (1)
+    ; from that point forward.
+
+    nc_ioctl_get_media_changed_connected:
+
+    mov    si, curr_unit
+    mov    al, [si].unit_media_check
+    stosb
+
+    ; Always answer 'no' from now on.  (If the command line utility changes
+    ; it that new value will get used first before this happens.)
+    mov    [si].unit_media_check, 1
+    jmp    nc_done
+
+  nc_ioctl_cmd_audio_disk_info:             ; 10
+
+    NC_EXIT_IF_NOT_READY
+
+    mov    si, curr_unit
+    xor    ax, ax
+    stosw                                ; First and last tracks (0)
+    mov    ax, WORD PTR [si].unit_leadout
+    stosw
+    mov    ax, WORD PTR [si].unit_leadout+2
+    stosw
+
+    jmp    nc_done
+
+  nc_ioctl_cmd_audio_track_info:            ; 11
+
+    NC_EXIT_IF_NOT_READY
+
+    xor    ax, ax
+    stosb
+    mov    ah, 2
+    stosw
+    xor    ax, ax
+    stosw
+    mov    al, 0x60
+    stosb
+    jmp    nc_done
+
+  nc_ioctl_cmd_audio_status_info:           ; 15
+
+    NC_EXIT_IF_NOT_READY
+
+    xor    ax, ax
+    mov    cx, 5
+    rep    stosw
+    jmp    nc_done
+
+  nc_cmd_ioctl_input_netcd_init:
+
+    ; Copy two far pointers to the user buffer:
+    ;  * net_data structure
+    ;  * address to the device specific data
+
+    ; ES:DI is already setup to point at the 2nd byte of the buffer they provided.
+
+    mov    ax, OFFSET shared_data   ; net_data offset
+    stosw
+    mov    ax, cs                   ; net_data segment
+    stosw
+
+    mov    ax, curr_unit            ; drive specific data offset
+    stosw
+    mov    ax, cs                   ; drive specific data segment
+    stosw
+
+    ; Restore the rh segment
+    mov    ax, cs:rh_seg
+    mov    es, ax
+    mov    bx, cs:rh_off
+
+    ; Write the return code (number of bytes written).  This will count the command byte.
+    mov    es:[bx].rh_ioctl_count, 9
+
+    jmp    nc_done
+
+
+nc_read_long:
+  NC_EXIT_IF_NOT_READY
+  call   nc_setup_cmd_vars
+  call   network_read
+  jmp    nc_done
+
+
+nc_cmd_unknown_unit:
+  mov    es:[bx].rh_status, 0x8001
+  jmp    nc_done
+
+nc_cmd_bad_or_unknown:
+  mov    es:[bx].rh_status, 0x8003
+  jmp    nc_done
+
+nc_cmd_not_ready:
+  mov    es:[bx].rh_status, 0x8002
+  ; Fall through to nc_done
+
+; Done: set the done bit, restore state and exit
+nc_not_implemented:
+nc_done:
+  mov    cs:cmd_active, 0
+  or     es:[bx].rh_status, 0x0100
+
+  pop    es
+  pop    ds
+  pop    di
+  pop    si
+  pop    bp
+  pop    dx
+  pop    cx
+  pop    bx
+  pop    ax
+  popf
+
+  ret
+
+
+; ============================================================================
+;
+; Utility functions for Input and Output
+
+nc_setup_cmd_vars proc near
+
+  ; Copy the user buffer address, start LBA and count from the RH and store
+  ; them locally.  We will be modifying our local copies at the main loop
+  ; progresses.
+
+  mov    ax, es:[bx].read_long_buf_off   ; User buffer offset
+  mov    cmd_user_buf_off, ax
+  mov    ax, es:[bx].read_long_buf_seg   ; User buffer offset
+  mov    cmd_user_buf_seg, ax
+
+  mov    ax, es:[bx].read_long_count     ; Sector count
+  mov    cmd_count, ax
+
+  mov    ax, WORD PTR es:[bx].read_long_lba  ; Low 16 bits
+  mov    WORD PTR cmd_start, ax
+  mov    ax, WORD PTR es:[bx].read_long_lba + 2  ; High 16 bits
+  mov    WORD PTR cmd_start + 2, ax
+
+  ; Make adjustments for 2K sectors
+  shl    cmd_count, 1
+  shl    cmd_count, 1
+
+  shl    WORD PTR cmd_start, 1
+  rcl    WORD PTR cmd_start+2, 1
+  shl    WORD PTR cmd_start, 1
+  rcl    WORD PTR cmd_start+2, 1
+
+  ret
+
+nc_setup_cmd_vars endp
+
+
 
 ; ============================================================================
 ;
@@ -3285,13 +3648,11 @@ f_reset_interface endp
 ; of the storage called for by the number of units.
 
 even
-units_storage label unit_data
+units_storage_with_cdrom label unit_data
 
-
-drive_units_opt    db          1         ; Assume 1 unit will be installed
-ten                db         10         ; Used to divide by 10
 cursor_off         dw          ?         ; current offset of our config.sys line
 cursor_seg         dw          ?         ; segment of our config.sys line
+
 
 
 printMsg macro mesg:REQ
@@ -3300,12 +3661,145 @@ printMsg macro mesg:REQ
   int 0x21
 endm
 
-printErrAndExit macro mesg:REQ
-  mov dx, OFFSET mesg
-  mov ah, 9
-  int 0x21
-  jmp   initial_error_path
-endm
+
+; This is the first init code to run.  Scan the flags to ensure they are valid.
+; If anything is wrong set return codes and alter the device header to ensure
+; the second set of init code doesn't run.
+;
+; It CD-ROM support is not needed this code will "hide" the device name by
+; altering it and the next code will set the break address to overwrite most
+; of the CD-ROM functions.
+
+nc_initial proc near
+
+  printMsg Hello
+
+  ; Scan the flags to see if CD-ROM support is requested.  If it is not
+  ; then rename the driver to make it more difficult to stumble upon
+  ; while leaving a small valid stub in place.
+
+  ; scanswitch setup
+  mov   ax, es:[bx].rh0_bpb_array_off
+  mov   cursor_off, ax
+  mov   ax, es:[bx].rh0_bpb_array_off+2
+  mov   cursor_seg, ax
+
+  cld
+
+  nc_initial_scanswitches_top:
+
+    push  ds                                   ; scanswitch alters ds
+    call  scanswitch
+    pop   ds                                   ; restore ds
+
+    cmp   cl, 0
+    je    nc_initial_no_more_switches
+
+    cmp   cl, 255
+    jz    nc_initial_switch_format_error
+
+    cmp   cl, 'd'
+    jne   nc_initial_is_c_flag
+    cmp   bx, Max_Units
+    ja    nc_initial_bad_drive_count
+    mov   shared_data.net_block_units, bl
+    jmp   nc_initial_scanswitches_top
+
+    nc_initial_is_c_flag:
+    cmp   cl, 'c'
+    jne   nc_initial_unknown_switch
+    cmp   bx, 8                                ; Arbitrary - could be more.
+    ja    nc_initial_bad_drive_count
+    mov   shared_data.net_cdrom_units, bl
+    mov   nc_units, bl
+    jmp   nc_initial_scanswitches_top
+
+
+  nc_initial_no_more_switches:
+
+  ; Check the total number of units specified and balk if it is more than 24.
+  ; Fixme: This should take into account the starting drive letter that was
+  ; offered to the block device.
+
+  mov   al, shared_data.net_block_units
+  add   al, shared_data.net_cdrom_units
+  cmp   al, Max_Units
+  ja    nc_initial_bad_drive_count
+  cmp   al, 0
+  je    nc_initial_bad_drive_count
+
+
+  ; Restore pointer to request header in ES:BX
+  mov    ax, cs:rh_seg
+  mov    es, ax
+  mov    bx, cs:rh_off
+
+  ; Set the break address to a safe location.  If net_cdrom_units is 0 then
+  ; the next driver will adjust the break address lower.
+  mov   es:[bx].rh0_brk_off, OFFSET units_storage_with_cdrom
+  mov   es:[bx].rh0_brk_seg, cs
+
+  cmp   shared_data.net_cdrom_units, 0
+  je    nc_init_stub_load
+
+  ; All good - we are loading with CD-ROM support.
+  ret
+
+
+  ; This is not an error, we just don't need the CD-ROM code.  But if we send back a
+  ; bad return code the block driver may not load so just leave a stub in place.
+  nc_init_stub_load:
+  mov   cs:nc_dev_name, 0x20             ; Change the device name to make it difficult to access.
+  ret
+
+
+
+  nc_initial_unknown_switch:
+  printMsg UnknownSwitch
+  jmp nc_initial_hard_error
+
+  nc_initial_switch_format_error:
+  printMsg BadSwitchFormat
+  jmp nc_initial_hard_error
+
+  nc_initial_bad_drive_count:
+  printMsg BadDriveCnt
+  ; Fall through to nc_initial_hard_error
+
+
+  nc_initial_hard_error:
+
+  ; Restore pointer to request header in ES:BX
+  mov    ax, cs:rh_seg
+  mov    es, ax
+  mov    bx, cs:rh_off
+
+  ; Set the error flag, and set the break location to the very start so that
+  ; DOS discards the storage and installs nothing.  This works for DOS 3.0 and up.
+  mov    es:[bx].rh_status, 0x8000
+  mov    es:[bx].rh0_brk_off, 0
+  mov    es:[bx].rh0_brk_seg, cs
+
+  ; Drastic action for DOS 2.x that works on later versions too.  DOS 2.x
+  ; doesn't look at the error code in rh_status.  If you are a block driver and
+  ; you say you support 0 units it will discard appropriately, but character
+  ; mode drivers seem to get linked even if you set the break address to try to
+  ; discard them.  This causes crashes.
+  ;
+  ; Modify our device header to call ourselves a block device driver and set the
+  ; units to zero.  Also set the next device header link to "end of chain" to
+  ; avoid having the block mode driver even start.
+
+  mov    nc_dev_header, 0xffff
+  mov    nc_dev_header+2, 0xffff
+  mov    nc_dev_attr, 0x6002
+
+  mov    es:[bx].rh0_units, 0
+
+  ret
+
+nc_initial endp
+
 
 
 initial proc near
@@ -3326,67 +3820,33 @@ initial proc near
   mov   word ptr shared_data.test_UDP+2, cs
   endif
 
-  printMsg Hello
+  ; Print number of block devices and cdrom devices
+  printMsg UnitsSupported1
+  xor   ax, ax
+  mov   al, shared_data.net_block_units
+  mov   bx, 10
+  call  print_number
+  printMsg UnitsSupported2
+  xor   ax, ax
+  mov   al, shared_data.net_cdrom_units
+  mov   bx, 10
+  call  print_number
+
+  cmp   shared_data.net_block_units, 0
+  ja    initial_print_first_block_letter
+
+  printMsg EndLine
+  jmp   initial_timer_setup
 
 
-  ; scanswitch setup
-  ;
-  ; The request header has a pointer to our line in config.sys after "device='.
-  ; Place that address in cursor_off and cursor_seg, where scanswitch can load it.
-  ; scanswitch will advance it and use cursor_off and cursor_seg to remember where
-  ; it left off.
-
-  mov   ax, es:[bx].rh0_bpb_array_off
-  mov   cursor_off, ax
-  mov   ax, es:[bx].rh0_bpb_array_off+2
-  mov   cursor_seg, ax
-
-  cld
-
-  initial_scanswitches_top:
-  push  ds                       ; scanswitch alters ds
-  call  scanswitch
-  pop   ds                       ; restore ds
-
-  cmp   cl, 0
-  jz    initial_no_more_switches
-
-  cmp   cl, 255
-  jz    initial_switch_format_error
-
-  cmp   cl, 'd'
-  jnz   initial_unknown_switch
-
-
-  ; The -d switch is only legal between 1 and 4 drives.  Reject other values.
-  cmp   bx, 1
-  jb    initial_bad_drive_count
-  cmp   bx, Max_Units
-  ja    initial_bad_drive_count
-
-  mov   drive_units_opt, bl
-  jmp   initial_scanswitches_top
-
-
-  initial_bad_drive_count:
-  printErrAndExit BadDriveCnt
-
-  initial_unknown_switch:
-  printErrAndExit UnknownSwitch
-
-  initial_switch_format_error:
-  printErrAndExit BadSwitchFormat
-
-
-  initial_no_more_switches:
-
+  initial_print_first_block_letter:
   mov   ah, 0x30                         ; Get DOS version
   int   0x21
   cmp   al, 2
-  jnz   initial_above_dos_2              ; Skip if better than DOS 2
+  ja    initial_above_dos_2              ; Skip if better than DOS 2
 
   printMsg Hello2_DOS2
-  jmp   initial_num_drives
+  jmp   initial_timer_setup
 
   initial_above_dos_2:
 
@@ -3399,28 +3859,7 @@ initial proc near
   add   al, 'A'                           ; Make it ASCII
   mov   shared_data.net_first_letter, al  ; Save it for future reference.
   mov   DriveLetter, al
-  printMsg Hello2
-
-  initial_num_drives: 
-
-  xor   ax, ax
-  mov   al, drive_units_opt
-  div   ten
-  add   al, 48
-  add   ah, 48
-  cmp   al, 48
-  jnz   initial_double_digits
-
-  ; Just one digit to display
-  mov   UnitsSupported2, ah
-  jmp   initial_print_number
-
-  initial_double_digits:
-  mov   UnitsSupported2, al
-  mov   UnitsSupported2+1, ah
-
-  initial_print_number:
-  printMsg UnitsSupported1
+  printMsg FirstBlockDrive
 
   initial_timer_setup:
 
@@ -3445,24 +3884,32 @@ initial proc near
 
 
   ; Set the base pointer for the unit specific storage to make it easy to find.
-  mov shared_data.net_units_start, OFFSET units_storage
+  cmp   shared_data.net_cdrom_units, 0
+  je    initial_no_cdrom
+  mov   shared_data.net_units_start, OFFSET units_storage_with_cdrom
+  jmp   initial_break_addr_set
+  initial_no_cdrom:
+  mov   shared_data.net_units_start, OFFSET units_storage_no_cdrom
+
+  initial_break_addr_set:
 
 
   ; DOS 2.x claims to update the header with the number of units based on the
   ; return code and later versions of DOS actually do it.  Do it unconditionally
-  ; here so DOS 2.x is consistent and we can use the value from the command line
+  ; here so DOS 2.x is consistent.
   ; utility.
 
-  mov    al, drive_units_opt
-  mov    cs:unit_count, al
+  mov    al, shared_data.net_block_units
+  mov    nd_unit_count, al
 
 
   ; Setup to wipe out the unit specific data to zeros.  The actual wiping
   ; will be done on return, as it steps on the memory where this code is
   ; currently sitting.
 
-  xor    dx, dx                          ; Get number of units in dx
-  mov    dl, al
+  xor    dx, dx
+  mov    dl, shared_data.net_cdrom_units
+  add    dl, shared_data.net_block_units
   mov    ax, size unit_data              ; Size of unit structure
   mul    dx
   mov    dx, ax                          ; Save bytes in dx for later
@@ -3472,7 +3919,7 @@ initial proc near
 
   ; DX has the number of bytes for the unit storage.  Add an offset to the
   ; unit storage, which then makes it the starting location for the next driver.
-  add    dx, OFFSET units_storage
+  add    dx, shared_data.net_units_start
 
   ; Record where our incoming and outgoing packet buffers are going to be.
   mov    incoming_buf_p, dx
@@ -3488,12 +3935,24 @@ initial proc near
   ; Return number of supported units.  Also provde a pointer to the BPB array
   ; for the initial ram disks (one for each unit.)
 
-  mov    al, cs:unit_count
+  mov    al, cs:shared_data.net_block_units
   mov    es:[bx].rh0_units, al
+
+  cmp    al, 0
+  je     init_no_bpb
+
   mov    word ptr es:[bx].rh0_bpb_array_off, OFFSET RamDiskBPBArray
   mov    word ptr es:[bx].rh0_bpb_array_seg, cs
+  jmp    init_break_addr
+
+  init_no_bpb:
+  mov    nd_dev_attr, 0xc000
+  mov    nd_unit_count, 0x20
+  mov    word ptr es:[bx].rh0_bpb_array_off, 0
+  mov    word ptr es:[bx].rh0_bpb_array_seg, 0
 
 
+  init_break_addr:
   ; Set the address to load the next driver at.  After our unit storage.
   mov    es:[bx].rh0_brk_off, dx
   mov    es:[bx].rh0_brk_seg, cs
@@ -3503,11 +3962,15 @@ initial proc near
 
   mov    ax, cs                          ; es:di points to the unit storage
   mov    es, ax
-  mov    di, OFFSET units_storage 
+  mov    di, cs:shared_data.net_units_start
   xor    ax, ax
 
   ret
 
+
+  initial_bad_drive_count:
+  printMsg BadDriveCnt
+  ; Fall through to error path.
 
 
   initial_error_path:
@@ -3518,12 +3981,15 @@ initial proc near
   mov    bx, cs:rh_off
 
   ; Set units to 0, set the error flag, and set the break location to the
-  ; very start (the attribute word) so that DOS discards the storage and
-  ; installs nothing.
+  ; very start so that DOS discards the storage and installs nothing.
+  ;
+  ; Fixme: This is not going to work because the character mode device
+  ; driver is already loaded and linked in the chain.  So if you have to
+  ; abort the load, do it there.
 
   mov    es:[bx].rh0_units, 0
   mov    es:[bx].rh_status, 0x8000
-  mov    ax, OFFSET next_dev
+  mov    ax, OFFSET nc_dev_header
   mov    es:[bx].rh0_brk_off, ax
   mov    es:[bx].rh0_brk_seg, cs
 
@@ -3620,15 +4086,87 @@ scanswitch endp
 
 
 
+
+
+; ============================================================================
+;
+; print_number
+;
+; Given a 16 bit value, divide by 10 to get a quotient and a remainder.
+; The remainder is the digit to print.  When the quotient is zero, that
+; dividend is the last digit to print.  Unfortunately, the digits come
+; out in the wrong order with this technique so we'll use the stack to
+; print them in the corret order.
+;
+; Input AX = the number to print
+;       BX = the base to print in.  (10 or 16)
+
+print_number_chars db '0123456789ABCDEF'
+
+print_number_width dw ?
+
+print_number proc near
+
+  push  cx
+  push  dx
+
+  mov   cx, 0
+
+  print_number_1:
+  inc   cx
+  xor   dx, dx
+  div   bx                               ; AX is quotient, DX is remainder
+  push  dx
+
+  cmp   ax, 0
+  jne   print_number_1
+
+  cmp   bx, 16
+  jne   print_number_no_leading_0s
+
+  cmp   cx, print_number_width
+  je    print_number_no_leading_0s
+
+  push  cx
+  mov   ax, print_number_width
+  sub   ax, cx
+  mov   cx, ax
+
+  print_number_leading_0s:
+    mov   dl, '0'
+    mov   ah, 0x2
+    int   0x21
+    loop  print_number_leading_0s
+
+  pop  cx
+
+  print_number_no_leading_0s:
+
+  mov   ah, 2
+  print_number_2:
+  pop   si
+  mov   dl, [print_number_chars+si]
+  int   0x21
+  loop print_number_2
+
+  pop   dx
+  pop   cx
+
+  ret
+
+print_number endp
+
+
 Hello           db    'mTCP NetDrive (Nov 10 2023) by M Brutman (C) 2023-2026 (www.brutman.com/mTCP)',13,10,'$'
-Hello2_DOS2     db    '  First network drive is (unknown - DOS 2.x detected), ','$'
-Hello2          db    '  First network drive is '
-DriveLetter     db    'X:, ','$'
-UnitsSupported1 db    'Number of drives: '
-UnitsSupported2 db    '  ',13,10,'$'
+Hello2_DOS2     db    13,10,'  DOS 2.x detected: First block device letter is unknown',13,10,'$'
+UnitsSupported1 db    '  Block devices: ','$'
+UnitsSupported2 db    ', CDROM devices: ','$'
+FirstBlockDrive db    ', First block device is '
+DriveLetter     db    ' :',13,10,'$'
+EndLine         db    13,10,'$'
 
 BadSwitchFormat db    '  Error: Bad switch format, not loading',13,10,'$'
-BadDriveCnt     db    '  Error: Bad number of drives on -d switch, not loading',13,10,'$'
+BadDriveCnt     db    '  Error: Bad number of drives specified, not loading',13,10,'$'
 UnknownSwitch   db    '  Error: Invalid switch specified, not loading',13,10,'$'
 
 
