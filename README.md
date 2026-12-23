@@ -34,8 +34,7 @@ by going to UTILS and running wmake.
 
 If you are including mTCP in your project to use the TCP/IP library, consider using git submodules. Yes, you are
 introducing a dependency but it will help keep you up to date, especially as the mTCP library changes and gets
-fixes or new features. The API has been stable for years. See https://github.com/radozd/ftp2p for an example of
-how to use mTCP as a submodule.
+fixes or new features. The API has been stable for years.
 
 Forking is also a reasonable alternative - at least you can see the upstream changes when they happen.
 
