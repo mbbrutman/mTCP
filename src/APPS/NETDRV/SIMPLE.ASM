@@ -3678,13 +3678,36 @@ nc_initial proc near
   ; then rename the driver to make it more difficult to stumble upon
   ; while leaving a small valid stub in place.
 
-  ; scanswitch setup
-  mov   ax, es:[bx].rh0_bpb_array_off
-  mov   cursor_off, ax
-  mov   ax, es:[bx].rh0_bpb_array_off+2
-  mov   cursor_seg, ax
+  push  ds
+
+  mov   si, es:[bx].rh0_bpb_array_off
+  mov   ds, es:[bx].rh0_bpb_array_off+2
+
+  ; Skip to the first space.  If we hit the end of line first, it is an error.
 
   cld
+
+  nc_initial_find_first_space:
+    lodsb
+    cmp    al, 0x20
+    je     nc_initial_first_space_found
+    cmp    al, 10
+    je     nc_initial_no_space_found
+    cmp    al, 13
+    je     nc_initial_no_space_found
+    jmp    nc_initial_find_first_space
+
+  nc_initial_no_space_found:
+  pop    ds
+  jmp    nc_initial_no_more_switches
+
+  nc_initial_first_space_found:
+
+  ; scanswitch setup
+  mov    cs:cursor_off, si
+  mov    cs:cursor_seg, ds
+
+  pop    ds
 
   nc_initial_scanswitches_top:
 
