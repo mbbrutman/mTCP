@@ -36,7 +36,7 @@ memory_model = -ml
 extra_objs = unicode.obj
 extra_opts = -DFILEXFER -DRLE_GRAPHICS -DTELNET_UNICODE -DSIXEL_GRAPHICS
 
-compile_options = $(cpu_flag) $(memory_model) -DCFG_H="telnet.cfg" -oh -ok -ot -s -oa -ei -zp2 -zpw -we -ob -ol+ -oi+
+compile_options = $(cpuflag) $(memory_model) -DCFG_H="telnet.cfg" -oh -ok -ot -s -oa -ei -zp2 -zpw -we -ob -ol+ -oi+
 compile_options += -i=$(tcp_h_dir) -i=$(common_h_dir)
 
 !ifeq memory_model -mc

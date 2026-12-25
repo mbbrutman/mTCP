@@ -5,7 +5,7 @@
 
 # 0=8086, 1=80186, 2=80286, 3=80386, 4=80486, 5=Pentium, 6=Pentium Pro
 #
-cpu_flag = -0
+cpuflag = -0
 
 tcp_h_dir = ..\..\TCPINC\
 tcp_c_dir = ..\..\TCPLIB\
