@@ -1444,29 +1444,33 @@ void doConnect( void ) {
 
 
   // Set unit specific max readahead, readahead delay and max write size.
+  // SLIP connections should not use read-ahead.
 
   char *slip = getenv( "MTCPSLIP" );
+  if ( slip == NULL ) {
 
-  // Set the readahead if it was requested.  (The default is 0 which is fine.)
-  if ( (readAheadParm == -1) && (slip == NULL) ) {
+    // Set the readahead if it was requested.  (The default is 0 which is fine.)
+    if ( readAheadParm == -1 ) {
 
-    // readAheadParm not set; use a reasonable default
+      // readAheadParm not set; use a reasonable default
 
-    if ( DetectedCPU == 0 ) {
-      curr_unit->max_readahead = 4*2;   // 4KB (8 blocks) for slower machines
-    } else if ( DetectedCPU == 1 ) {
-      curr_unit->max_readahead = 4*2;   // 4KB (8 blocks) for faster machines
-    } else if ( DetectedCPU == 2 ) {
-      curr_unit->max_readahead = 8*2;   // 8KB (16 blocks) for even faster machines
+      if ( DetectedCPU == 0 ) {
+        curr_unit->max_readahead = 4*2;   // 4KB (8 blocks) for slower machines
+      } else if ( DetectedCPU == 1 ) {
+        curr_unit->max_readahead = 4*2;   // 4KB (8 blocks) for faster machines
+      } else if ( DetectedCPU == 2 ) {
+        curr_unit->max_readahead = 8*2;   // 8KB (16 blocks) for even faster machines
+      } else {
+        curr_unit->max_readahead = 16*2;  // 16KB (32 blocks) for the fastest machines
+      }
+
     } else {
-      curr_unit->max_readahead = 16*2;  // 16KB (32 blocks) for the fastest machines
+      curr_unit->max_readahead = readAheadParm*2;
     }
 
-  } else {
-    curr_unit->max_readahead = readAheadParm*2;
+    // curr_unit->readahead_delay = 0;
   }
 
-  curr_unit->readahead_delay = 0;
 
   if ( BlockDevice ) {
     // The user specifies this in KB, we use blocks in the device driver.
